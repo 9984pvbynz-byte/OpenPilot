@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from 'electron'
+import { app, BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { IPC } from '../shared/runtime-contract'
@@ -52,12 +52,23 @@ async function boot(): Promise<void> {
     if (!contents.isDestroyed() && contents.getURL() === rendererUrl) contents.send(IPC.changed, snapshot)
   })
   runtime = supervisor
-  ipcMain.handle(IPC.snapshot, (event) => {
+  function assertTrustedRenderer(event: IpcMainInvokeEvent): void {
     if (contents.isDestroyed() || event.sender !== contents ||
         event.senderFrame !== contents.mainFrame || event.senderFrame?.url !== rendererUrl) {
-      throw new Error('Untrusted runtime status request.')
+      throw new Error('Untrusted renderer request.')
     }
+  }
+  ipcMain.handle(IPC.snapshot, (event) => {
+    assertTrustedRenderer(event)
     return supervisor.getSnapshot()
+  })
+  ipcMain.handle(IPC.listDesktopWindows, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.listDesktopWindows(value)
+  })
+  ipcMain.handle(IPC.inspectDesktopWindow, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.inspectDesktopWindow(value)
   })
 
   let windowClosing = false

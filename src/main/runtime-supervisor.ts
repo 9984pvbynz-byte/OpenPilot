@@ -1,12 +1,15 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { RuntimeSnapshot } from '../shared/runtime-contract'
-import { checkHealth, openRuntimeChannel, parseRuntimeAddress } from './runtime-transport'
+import { parseInspectDesktopOptions, parseListDesktopOptions } from './desktop-validation'
+import {
+  checkHealth, desktopFailure, inspectDesktopWindow, listDesktopWindows, openRuntimeChannel, parseRuntimeAddress
+} from './runtime-transport'
 
 const START_TIMEOUT = 15_000
 const GRACEFUL_STOP_TIMEOUT = 4_000
@@ -37,6 +40,7 @@ export class RuntimeSupervisor {
   private readonly token = randomBytes(32).toString('hex')
   private child?: ChildProcessWithoutNullStreams
   private runtimePid?: number
+  private runtimePort?: number
   private runtimeExited = false
   private termination?: Promise<RuntimeStopResult>
   private stopCompletion?: Promise<RuntimeStopResult>
@@ -57,6 +61,28 @@ export class RuntimeSupervisor {
 
   getSnapshot(): RuntimeSnapshot {
     return this.snapshot
+  }
+
+  async listDesktopWindows(value: unknown) {
+    const requestId = randomUUID()
+    const options = parseListDesktopOptions(value)
+    if (!options) return desktopFailure(requestId, 'INVALID_REQUEST', '窗口列表参数不合法。')
+    const port = this.connectedPort()
+    if (!port) return desktopFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 尚未连接。')
+    return listDesktopWindows(port, this.token, this.lifetime.signal, requestId, options)
+  }
+
+  async inspectDesktopWindow(value: unknown) {
+    const requestId = randomUUID()
+    const options = parseInspectDesktopOptions(value)
+    if (!options) return desktopFailure(requestId, 'INVALID_REQUEST', '控件检查参数不合法。')
+    const port = this.connectedPort()
+    if (!port) return desktopFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 尚未连接。')
+    return inspectDesktopWindow(port, this.token, this.lifetime.signal, requestId, options)
+  }
+
+  private connectedPort(): number | undefined {
+    if (this.snapshot.status === 'connected' && !this.quitting && !this.lifetime.signal.aborted) return this.runtimePort
   }
 
   start(): void {
@@ -161,6 +187,7 @@ export class RuntimeSupervisor {
       this.fail('Runtime WebSocket 已断开。')
     })
     signal.throwIfAborted()
+    this.runtimePort = port
     this.update({ status: 'connected', message })
     console.info('[runtime] health verified; WebSocket ready received')
   }

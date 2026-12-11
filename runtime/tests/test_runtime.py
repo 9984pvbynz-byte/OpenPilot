@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
+from uuid import uuid4
 
 import pytest
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -35,10 +36,12 @@ class Runtime:
     def headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}"}
 
-    def request(self, path: str, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+    def request(
+        self, path: str, headers: dict[str, str] | None = None, *, method: str = "GET", body: str | None = None
+    ) -> tuple[int, dict]:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=TIMEOUT)
         try:
-            connection.request("GET", path, headers=headers or {})
+            connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -46,10 +49,10 @@ class Runtime:
 
 
 @contextmanager
-def run_runtime() -> Iterator[Runtime]:
+def run_runtime(command: list[str] = COMMAND) -> Iterator[Runtime]:
     token = secrets.token_hex(32)
     with subprocess.Popen(
-        COMMAND, cwd=RUNTIME_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        command, cwd=RUNTIME_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="utf-8",
     ) as process:
         assert process.stdin and process.stdout and process.stderr
@@ -161,3 +164,88 @@ def test_invalid_bootstrap_fails_closed(bootstrap: str) -> None:
     assert result.stdout == ""
     assert "Invalid or missing desktop bootstrap" in result.stderr
     assert "do-not-log-this-value" not in result.stderr
+
+
+DESKTOP_LIST = "/v1/desktop/windows/list"
+DESKTOP_INSPECT = "/v1/desktop/inspect"
+
+
+def desktop_post(runtime: Runtime, path: str, body: dict | str, headers: dict | None = None) -> tuple[int, dict]:
+    return runtime.request(
+        path,
+        {"Content-Type": "application/json", **(runtime.headers if headers is None else headers)},
+        method="POST",
+        body=body if isinstance(body, str) else json.dumps(body),
+    )
+
+
+@pytest.mark.parametrize("path", [DESKTOP_LIST, DESKTOP_INSPECT])
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalid"}])
+def test_desktop_endpoints_reject_missing_and_wrong_tokens(runtime: Runtime, path: str, headers: dict) -> None:
+    http_status, body = desktop_post(runtime, path, {"request_id": str(uuid4())}, headers)
+    assert http_status == 401
+    assert body["request_id"]
+    assert body["status"] == "error" and body["data"] is None
+    assert body["error"]["code"] == "UNAUTHORIZED"
+
+
+@pytest.mark.parametrize(("path", "arguments"), [
+    (DESKTOP_LIST, {"max_windows": 0}),
+    (DESKTOP_LIST, {"title": " "}),
+    (DESKTOP_LIST, {"timeout_ms": "500"}),
+    (DESKTOP_LIST, {"execute": "forbidden"}),
+    (DESKTOP_INSPECT, {"target": {"title": "Example", "hwnd": 5, "pid": 7}}),
+    (DESKTOP_INSPECT, {"target": {"hwnd": 2}}),
+    (DESKTOP_INSPECT, {"target": {"title": "Example"}, "max_depth": 13}),
+    (DESKTOP_INSPECT, {"target": {"title": "Example"}, "max_nodes": 501}),
+])
+def test_desktop_validates_request_limits(runtime: Runtime, path: str, arguments: dict) -> None:
+    request_id = str(uuid4())
+    http_status, body = desktop_post(runtime, path, {"request_id": request_id, **arguments})
+    assert http_status == 422
+    assert body["request_id"] == request_id
+    assert body["status"] == "error" and body["data"] is None
+    assert body["error"]["code"] == "INVALID_REQUEST"
+
+
+def test_desktop_rejects_invalid_json_and_oversize_bodies(runtime: Runtime) -> None:
+    for problem, expected in (("{", (422, "INVALID_REQUEST")), ("x" * 4097, (413, "PAYLOAD_TOO_LARGE"))):
+        http_status, body = desktop_post(runtime, DESKTOP_LIST, problem)
+        assert (http_status, body["error"]["code"]) == expected
+        assert body["status"] == "error" and body["data"] is None
+
+
+def test_provider_fault_timeout_and_duplicate_do_not_block_http_or_runtime_exit() -> None:
+    fixture = RUNTIME_DIR / "tests" / "fixtures" / "blocked_desktop.py"
+    with run_runtime([sys.executable, "-u", str(fixture)]) as runtime:
+        failure = {"request_id": str(uuid4()), "title": "fail"}
+        http_status, body = desktop_post(runtime, DESKTOP_LIST, failure)
+        assert http_status == 502
+        assert body["error"]["code"] == "UIA_FAILED"
+        assert "sensitive provider detail" not in json.dumps(body)
+
+        success = {"request_id": str(uuid4())}
+        http_status, body = desktop_post(runtime, DESKTOP_LIST, success)
+        assert http_status == 200
+        assert body == {"request_id": success["request_id"], "status": "ok",
+                        "data": {"windows": [], "truncated": False}, "error": None}
+        http_status, body = desktop_post(runtime, DESKTOP_LIST, success)
+        assert (http_status, body["error"]["code"]) == (409, "DUPLICATE_REQUEST")
+
+        blocked = {"request_id": str(uuid4()), "title": "block", "timeout_ms": 100}
+        http_status, body = desktop_post(runtime, DESKTOP_LIST, blocked)
+        assert (http_status, body["error"]["code"]) == (504, "UIA_TIMEOUT")
+        assert body["request_id"] == blocked["request_id"]
+        assert body["error"]["work_may_continue"] is True
+
+        http_status, body = desktop_post(runtime, DESKTOP_LIST, blocked)
+        assert (http_status, body["error"]["code"]) == (409, "DUPLICATE_REQUEST")
+        http_status, body = desktop_post(runtime, DESKTOP_LIST, {"request_id": str(uuid4())})
+        assert (http_status, body["error"]["code"]) == (503, "UIA_BUSY")
+        assert runtime.request("/health", runtime.headers) == (200, {"status": "ok", "protocolVersion": 1})
+
+        assert runtime.process.stdin
+        runtime.process.stdin.close()
+        assert runtime.process.wait(timeout=5) == 0
+        with pytest.raises(OSError):
+            runtime.request("/health", runtime.headers)

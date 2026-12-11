@@ -1,3 +1,7 @@
+import type {
+  DesktopInspectData, DesktopInspectOptions, DesktopListData, DesktopListOptions, DesktopResult
+} from './desktop-contract'
+
 export const PROTOCOL_VERSION = 1
 
 export interface RuntimeReadyMessage {
@@ -17,12 +21,16 @@ export interface RuntimeSnapshot {
 
 export const IPC = {
   snapshot: 'openpilot:runtime-snapshot',
-  changed: 'openpilot:runtime-changed'
+  changed: 'openpilot:runtime-changed',
+  listDesktopWindows: 'openpilot:desktop-windows-list',
+  inspectDesktopWindow: 'openpilot:desktop-inspect'
 } as const
 
 export interface OpenPilotBridge {
   getRuntimeSnapshot(): Promise<RuntimeSnapshot>
   onRuntimeSnapshot(callback: (snapshot: RuntimeSnapshot) => void): () => void
+  listDesktopWindows(options?: DesktopListOptions): Promise<DesktopResult<DesktopListData>>
+  inspectDesktopWindow(options: DesktopInspectOptions): Promise<DesktopResult<DesktopInspectData>>
 }
 
 declare global {

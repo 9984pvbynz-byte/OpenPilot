@@ -8,7 +8,9 @@ const bridge: OpenPilotBridge = {
     const listener = (_event: IpcRendererEvent, snapshot: RuntimeSnapshot) => callback(snapshot)
     ipcRenderer.on(IPC.changed, listener)
     return () => { ipcRenderer.removeListener(IPC.changed, listener) }
-  }
+  },
+  listDesktopWindows: (options) => ipcRenderer.invoke(IPC.listDesktopWindows, options),
+  inspectDesktopWindow: (options) => ipcRenderer.invoke(IPC.inspectDesktopWindow, options)
 }
 
 contextBridge.exposeInMainWorld('openPilot', bridge)

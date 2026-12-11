@@ -134,6 +134,30 @@ body { margin: 0; }
   overflow-wrap: anywhere;
 }
 
+.desktop-discovery { border-top: 1px solid var(--line); margin-top: 25px; padding-top: 22px; }
+.desktop-discovery h2 { margin: 0; font-size: 21px; }
+.desktop-discovery h3 { margin: 0 0 8px; font-size: 15px; overflow-wrap: anywhere; }
+.desktop-discovery p:not(.issue) { margin: 7px 0 13px; color: var(--muted); font-size: 14px; }
+.desktop-discovery label { display: block; margin: 13px 0 6px; font-size: 13px; font-weight: 650; }
+.desktop-search { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
+.desktop-search input { flex: 1; min-width: 125px; border: 1px solid #a9bdb6; border-radius: 7px; padding: 9px 11px; font: inherit; }
+.desktop-search button, .desktop-windows button { padding: 9px 11px; border: 1px solid var(--line); border-radius: 7px; font: inherit; text-align: left; overflow-wrap: anywhere; }
+.desktop-search button { background: var(--teal); color: white; }
+.desktop-discovery :is(button, input, .desktop-tree):focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.desktop-discovery button:not(:disabled) { cursor: pointer; }
+.desktop-discovery button:disabled { opacity: .62; }
+.desktop-search button:hover:not(:disabled) { background: #07584e; }
+.desktop-result { margin-top: 18px; }
+.desktop-windows, .desktop-tree, .desktop-tree ul { margin: 0; padding: 0; list-style: none; }
+.desktop-windows, .desktop-tree { max-height: 310px; overflow: auto; }
+.desktop-windows { display: grid; gap: 5px; padding: 3px; }
+.desktop-windows button { display: block; width: 100%; color: inherit; background: white; }
+.desktop-windows button[aria-pressed='true'], .desktop-windows button:hover:not(:disabled) { background: #e3f2eb; }
+.desktop-windows small, .desktop-control small { display: block; margin-top: 3px; color: var(--muted); font: 12px var(--mono); }
+.desktop-tree { padding: 6px 12px; border: 1px solid var(--line); border-radius: 7px; background: white; }
+.desktop-control { border-bottom: 1px solid var(--line); padding-block: 6px; font-size: 14px; overflow-wrap: anywhere; }
+.desktop-control code { color: var(--teal); font: 13px var(--mono); }
+
 @media (max-width: 480px) {
   .workspace { width: calc(100% - 32px); padding-block: 24px 32px; }
   .masthead { margin-bottom: 22px; }

@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { RuntimeSnapshot } from '../shared/runtime-contract';
+import { DesktopDiscovery } from './desktop-discovery';
 import './styles.css';
 
 const INITIAL_SNAPSHOT: RuntimeSnapshot = {
@@ -102,7 +103,7 @@ function OpenPilot() {
           </svg>
           <span>OpenPilot</span>
         </div>
-        <span className="phase">Phase 0</span>
+        <span className="phase">Phase 1.1</span>
       </header>
 
       <main className="console" data-status={status} aria-labelledby="page-title">
@@ -140,6 +141,7 @@ function OpenPilot() {
         </section>
 
         {error && <p className="issue" role="alert" data-testid="runtime-error">{error}</p>}
+        <DesktopDiscovery connected={status === 'connected'} />
       </main>
     </div>
   );

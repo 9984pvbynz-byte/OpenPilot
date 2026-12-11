@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { launchNotepadFixture, verifyNotepadDiscovery } from './smoke-uia.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const electron = createRequire(import.meta.url)('electron')
@@ -32,7 +33,7 @@ async function eventually(description, read, timeoutMs) {
   throw new Error(`Timed out: ${description}`, { cause: lastError })
 }
 
-async function connectDebug(url) {
+async function connectDebug(url, commandTimeoutMs = 3_000) {
   const ws = new WebSocket(url)
   try {
     await once(ws, 'open', { signal: AbortSignal.timeout(3_000) })
@@ -70,7 +71,7 @@ async function connectDebug(url) {
         const timer = setTimeout(() => {
           pending.delete(id)
           reject(new Error(`DevTools command timed out: ${method}`))
-        }, 3_000)
+        }, commandTimeoutMs)
         pending.set(id, { resolve, reject, timer })
         ws.send(JSON.stringify({ id, method, params }))
       })
@@ -191,6 +192,7 @@ async function smoke(scenario) {
   let runtimeAliveAtExit
   let exitProbeError
   let page
+  let notepad
   desktop.once('error', (error) => { launchError = error })
   desktop.once('exit', () => {
     if (!runtime) return
@@ -250,7 +252,7 @@ async function smoke(scenario) {
     }, startupMs)
     const pageUrl = new URL(target.webSocketDebuggerUrl)
     assert.equal(pageUrl.host, debugOrigin.host, 'DevTools page is on the test loopback port')
-    page = await connectDebug(pageUrl)
+    page = await connectDebug(pageUrl, scenario === 'notepad' ? 15_000 : undefined)
 
     await eventually('React displays the successful health and WebSocket event', async () => {
       const state = await evaluate(page, readDisplayedStatus)
@@ -259,7 +261,9 @@ async function smoke(scenario) {
     const boundary = await evaluate(page, verifyRendererBoundary)
     assert.equal(boundary.processType, 'undefined')
     assert.equal(boundary.requireType, 'undefined')
-    assert.deepEqual(boundary.bridgeKeys, ['getRuntimeSnapshot', 'onRuntimeSnapshot'])
+    assert.deepEqual(boundary.bridgeKeys, [
+      'getRuntimeSnapshot', 'inspectDesktopWindow', 'listDesktopWindows', 'onRuntimeSnapshot',
+    ])
     assert.deepEqual(boundary.snapshotKeys, ['error', 'health', 'message', 'revision', 'status'])
     assert.equal(boundary.health, 'ok')
     assert.equal(boundary.messageType, 'runtime.ready')
@@ -270,7 +274,14 @@ async function smoke(scenario) {
     assert.equal(anonymous.status, 401, 'An unauthenticated health request is rejected')
     await anonymous.body?.cancel()
 
-    if (!crashRuntime && process.env.OPENPILOT_SMOKE_SCREENSHOT) {
+    if (scenario === 'notepad') {
+      notepad = await launchNotepadFixture(profile, eventually)
+      await verifyNotepadDiscovery({
+        evaluate: (expression) => evaluate(page, expression), eventually, notepad, runtimePort: runtime.port,
+      })
+    }
+
+    if (scenario !== 'notepad' && !crashRuntime && process.env.OPENPILOT_SMOKE_SCREENSHOT) {
       const { data } = await page.send('Page.captureScreenshot', { format: 'png' })
       await writeFile(process.env.OPENPILOT_SMOKE_SCREENSHOT, Buffer.from(data, 'base64'))
     }
@@ -320,12 +331,21 @@ async function smoke(scenario) {
       }
     } finally {
       for (const reader of readers) reader.close()
-      await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
+      try {
+        await notepad?.close()
+      } finally {
+        await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
+      }
     }
   }
 }
 
-await smoke('normal')
-await smoke('runtime-crash')
-await smoke('invalid-renderer')
-await smoke('renderer-failure')
+if (process.argv.includes('--uia')) {
+  assert.equal(process.platform, 'win32', 'The Notepad smoke requires an interactive Windows desktop')
+  await smoke('notepad')
+} else {
+  await smoke('normal')
+  await smoke('runtime-crash')
+  await smoke('invalid-renderer')
+  await smoke('renderer-failure')
+}

@@ -11,7 +11,8 @@
     "check": "tsc --noEmit",
     "start": "electron .",
     "test": "vitest run",
-    "test:desktop": "npm run build && node scripts/smoke-desktop.mjs"
+    "test:desktop": "npm run build && node scripts/smoke-desktop.mjs",
+    "test:uia": "npm run build && node scripts/smoke-desktop.mjs --uia"
   },
   "dependencies": {
     "react": "^19.2.0",

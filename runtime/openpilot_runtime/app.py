@@ -1,13 +1,18 @@
 """The authenticated HTTP and WebSocket surface."""
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from secrets import compare_digest
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import FastAPI, WebSocket
 from pydantic import BaseModel
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from .desktop_api import DESKTOP_PATHS, desktop_router, error_response
+from .desktop_worker import DesktopWorker
 
 PROTOCOL_VERSION = 1
 
@@ -32,11 +37,11 @@ class SessionAuth:
                 return
 
         if scope["type"] == "http":
-            response = JSONResponse(
-                {"detail": "Unauthorized"},
-                status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+            headers = {"WWW-Authenticate": "Bearer"}
+            if scope["method"] == "POST" and scope["path"] in DESKTOP_PATHS:
+                response = error_response(str(uuid4()), 401, "UNAUTHORIZED", "Unauthorized.", headers=headers)
+            else:
+                response = JSONResponse({"detail": "Unauthorized"}, status_code=401, headers=headers)
             await response(scope, receive, send)
         else:
             await receive()  # Consume the ASGI connect event before denying the upgrade.
@@ -54,9 +59,19 @@ class RuntimeReady(BaseModel):
     timestamp: datetime
 
 
-def create_app(token: str) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+def create_app(token: str, *, desktop_worker: DesktopWorker | None = None) -> FastAPI:
+    worker = desktop_worker if desktop_worker is not None else DesktopWorker()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            worker.close()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False, lifespan=lifespan)
     app.add_middleware(SessionAuth, token=token)
+    app.include_router(desktop_router(worker))
 
     @app.get("/health")
     async def health() -> Health:

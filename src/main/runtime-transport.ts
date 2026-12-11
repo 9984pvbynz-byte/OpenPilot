@@ -1,10 +1,16 @@
-import { Agent, get } from 'node:http'
+import { Agent, get, request } from 'node:http'
 import WebSocket from 'ws'
+import {
+  DESKTOP_LIMITS, type DesktopInspectOptions, type DesktopListOptions, type DesktopResult
+} from '../shared/desktop-contract'
 import { PROTOCOL_VERSION, type RuntimeReadyMessage } from '../shared/runtime-contract'
+import { inspectData, listData, parseDesktopResponse } from './desktop-validation'
 
 // This non-global agent never consults system or environment proxy settings.
 const loopbackAgent = new Agent({ keepAlive: false })
 const MAX_MESSAGE_BYTES = 8 * 1024
+const MAX_DESKTOP_RESPONSE_BYTES = 2 * 1024 * 1024
+const DESKTOP_HTTP_GRACE_MS = 1_000
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -113,4 +119,77 @@ export function openRuntimeChannel(
       else if (!signal.aborted) onDisconnect()
     })
   })
+}
+
+export function desktopFailure(requestId: string, code: string, message: string, workMayContinue = false): DesktopResult<never> {
+  return { request_id: requestId, status: 'error', data: null, error: { code, message, work_may_continue: workMayContinue } }
+}
+
+export function listDesktopWindows(
+  port: number, token: string, lifetime: AbortSignal, requestId: string, options: DesktopListOptions
+) {
+  return postDesktop(port, token, lifetime, requestId, '/v1/desktop/windows/list', options, listData)
+}
+
+export function inspectDesktopWindow(
+  port: number, token: string, lifetime: AbortSignal, requestId: string, options: DesktopInspectOptions
+) {
+  return postDesktop(port, token, lifetime, requestId, '/v1/desktop/inspect', options, inspectData)
+}
+
+async function postDesktop<T>(
+  port: number, token: string, lifetime: AbortSignal, requestId: string,
+  path: '/v1/desktop/windows/list' | '/v1/desktop/inspect',
+  options: DesktopListOptions | DesktopInspectOptions, dataValid: (value: unknown) => value is T
+): Promise<DesktopResult<T>> {
+  if (lifetime.aborted) return desktopFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 尚未连接。')
+  // Let Runtime report its own wait deadline before timing out at the HTTP layer.
+  const deadline = AbortSignal.timeout((options.timeout_ms ?? DESKTOP_LIMITS.defaultTimeoutMs) + DESKTOP_HTTP_GRACE_MS)
+  const signal = AbortSignal.any([lifetime, deadline])
+  const body = JSON.stringify({ ...options, request_id: requestId })
+  const invalid = () => desktopFailure(requestId, 'INVALID_RUNTIME_RESPONSE', 'Runtime 返回了无效的控件发现响应。', true)
+
+  try {
+    return await new Promise<DesktopResult<T>>((resolve, reject) => {
+      const outgoing = request({
+        hostname: '127.0.0.1', port, path, method: 'POST', agent: loopbackAgent, signal,
+        headers: {
+          Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body)
+        }
+      }, (response) => {
+        response.on('error', reject)
+        const status = response.statusCode ?? 0
+        if (status < 200 || status >= 600 || (status >= 300 && status < 400)) {
+          resolve(invalid())
+          response.destroy()
+          return
+        }
+        let bytes = 0
+        const chunks: Buffer[] = []
+        response.on('data', (chunk: Buffer) => {
+          bytes += chunk.length
+          if (bytes > MAX_DESKTOP_RESPONSE_BYTES) {
+            resolve(invalid())
+            response.destroy()
+            return
+          }
+          chunks.push(chunk)
+        })
+        response.on('end', () => {
+          try {
+            const value: unknown = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'))
+            resolve(parseDesktopResponse(value, requestId, status, dataValid) ?? invalid())
+          } catch {
+            resolve(invalid())
+          }
+        })
+      })
+      outgoing.on('error', reject)
+      outgoing.end(body)
+    })
+  } catch {
+    if (deadline.aborted) return desktopFailure(requestId, 'TRANSPORT_TIMEOUT', '等待 Runtime 响应超时。', true)
+    if (lifetime.aborted) return desktopFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 连接已关闭。', true)
+    return desktopFailure(requestId, 'TRANSPORT_ERROR', '无法完成对 Runtime 的请求。', true)
+  }
 }
