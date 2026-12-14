@@ -1,0 +1,162 @@
+"""Provider configuration, routing and credential coordination without HTTP or SDKs."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from pydantic import ValidationError
+
+from .contracts import CREDENTIAL_PREFIX, MODEL_ROLES, ChannelConfig, ChannelCreate, ChannelUpdate, ModelProviderError, canonical_id
+from .credentials import CredentialManager, validated_secret
+from .registry import ProviderRegistry
+from .router import ModelRouter
+from .storage import ModelStore
+
+
+class ModelProviderService:
+    def __init__(self, store: ModelStore, credentials: CredentialManager, registry: ProviderRegistry | None = None):
+        self.store, self.credentials = store, credentials
+        self.registry = registry or ProviderRegistry()
+        self.router = ModelRouter(store, self.registry)
+
+    def list_providers(self):
+        return self.registry.list_providers()
+
+    @staticmethod
+    def _store(callback):
+        try:
+            return callback()
+        except ModelProviderError:
+            raise
+        except Exception:
+            raise ModelProviderError("STORAGE_UNAVAILABLE", "The model configuration operation could not be completed.") from None
+
+    def list_channels(self):
+        return self._store(self.store.list_channels)
+
+    def get_channel(self, channel_id: str) -> ChannelConfig:
+        canonical_id(channel_id)
+        return self._store(lambda: self.store.get_channel(channel_id))
+
+    def create_channel(self, configuration: ChannelCreate | dict[str, Any]) -> ChannelConfig:
+        try:
+            source = configuration.model_dump() if isinstance(configuration, ChannelCreate) else configuration
+            data = ChannelCreate.model_validate(source)
+        except (ValidationError, ValueError, TypeError):
+            raise ModelProviderError("INVALID_CONFIGURATION", "The model channel configuration is invalid.") from None
+        self.registry.get(data.provider_id)
+        now = datetime.now(UTC)
+        channel = ChannelConfig(**data.model_dump(), id=str(uuid4()), created_at=now, updated_at=now)
+        return self._store(lambda: self.store.create_channel(channel))
+
+    def update_channel(self, channel_id: str, configuration: ChannelUpdate | dict[str, Any]) -> ChannelConfig:
+        canonical_id(channel_id)
+        try:
+            source = configuration.model_dump(exclude_unset=True) if isinstance(configuration, ChannelUpdate) else configuration
+            data = ChannelUpdate.model_validate(source)
+        except (ValidationError, ValueError, TypeError):
+            raise ModelProviderError("INVALID_CONFIGURATION", "The model channel configuration is invalid.") from None
+        if data.provider_id is not None:
+            self.registry.get(data.provider_id)
+        return self._store(lambda: self.store.update_channel(channel_id, data.model_dump(exclude_unset=True)))
+
+    @staticmethod
+    def _credential_error(operation: str, callback):
+        try:
+            return callback()
+        except ModelProviderError:
+            raise
+        except Exception:
+            raise ModelProviderError(f"CREDENTIAL_{operation}_FAILED", "The secure credential operation could not be completed.") from None
+
+    def _restore(self, reference: str, original: str | None) -> None:
+        try:
+            if original is None:
+                self.credentials.delete(reference)
+            else:
+                self.credentials.put(reference, original)
+        except Exception:
+            raise ModelProviderError(
+                "CREDENTIAL_COMPENSATION_FAILED",
+                "The credential operation failed and its rollback could not be confirmed. Review this channel's credential state before continuing.",
+            ) from None
+
+    def set_credential(self, channel_id: str, secret: str) -> None:
+        validated_secret(secret)
+        with self.store.lock:
+            channel = self.get_channel(channel_id)
+            reference = channel.api_key_reference or CREDENTIAL_PREFIX + str(uuid4())
+            original = self._credential_error("READ", lambda: self.credentials.get(reference))
+            try:
+                self._credential_error("WRITE", lambda: self.credentials.put(reference, secret))
+                self._store(lambda: self.store.set_key_reference(
+                    channel.id, reference, expected_binding=(channel.provider_id, channel.base_url, channel.api_key_reference),
+                ))
+            except Exception:
+                self._restore(reference, original)
+                raise
+
+    def delete_credential(self, channel_id: str) -> None:
+        with self.store.lock:
+            channel = self.get_channel(channel_id)
+            if channel.api_key_reference is None:
+                return
+            reference = channel.api_key_reference
+            original = self._credential_error("READ", lambda: self.credentials.get(reference))
+            try:
+                self._credential_error("DELETE", lambda: self.credentials.delete(reference))
+                self._store(lambda: self.store.set_key_reference(
+                    channel.id, None, expected_binding=(channel.provider_id, channel.base_url, channel.api_key_reference),
+                ))
+            except Exception:
+                self._restore(reference, original)
+                raise
+
+    def delete_channel(self, channel_id: str) -> None:
+        canonical_id(channel_id)
+        with self.store.lock:
+            channel = self._store(lambda: self.store.assert_deletable(channel_id))
+            reference = channel.api_key_reference
+            original = self._credential_error("READ", lambda: self.credentials.get(reference)) if reference else None
+            try:
+                if reference:
+                    self._credential_error("DELETE", lambda: self.credentials.delete(reference))
+                self._store(lambda: self.store.delete_channel(channel_id))
+            except Exception:
+                if reference:
+                    self._restore(reference, original)
+                raise
+
+    def credential_status(self, channel_id: str) -> bool:
+        channel = self.get_channel(channel_id)
+        if channel.api_key_reference is None:
+            return False
+        return self._credential_error("READ", lambda: self.credentials.exists(channel.api_key_reference))
+
+    def get_routing(self):
+        return self._store(self.store.get_routing)
+
+    def set_default(self, channel_id: str | None):
+        if channel_id is not None:
+            canonical_id(channel_id)
+        return self._store(lambda: self.store.assign_route("default", "", channel_id))
+
+    def assign_role(self, role: str, channel_id: str | None):
+        if role not in MODEL_ROLES:
+            raise ModelProviderError("INVALID_ROLE", "The requested model role is not defined.")
+        if channel_id is not None:
+            canonical_id(channel_id)
+        return self._store(lambda: self.store.assign_route("role", role, channel_id))
+
+    def assign_task_type(self, task_type: str, channel_id: str | None):
+        if channel_id is not None:
+            canonical_id(channel_id)
+        return self._store(lambda: self.store.assign_route("task_type", task_type, channel_id))
+
+    def resolve(self, *, channel_id=None, role=None, task_type=None, required_capabilities=None):
+        return self._store(lambda: self.router.resolve(channel_id=channel_id, role=role, task_type=task_type, required_capabilities=required_capabilities))
+
+    def close(self) -> None:
+        self.store.close()

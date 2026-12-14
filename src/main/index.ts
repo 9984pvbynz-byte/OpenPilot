@@ -3,6 +3,8 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { IPC } from '../shared/runtime-contract'
 import { RuntimeSupervisor } from './runtime-supervisor'
+import { AgentClient } from './agent-client'
+import { AGENT_IPC, AGENT_ROUTES, type AgentMethod } from '../shared/agent-contract'
 
 let runtime: RuntimeSupervisor | undefined
 let shutdown: Promise<void> | undefined
@@ -26,11 +28,11 @@ async function boot(): Promise<void> {
 
   const desktop = new BrowserWindow({
     title: 'OpenPilot',
-    width: 1000,
-    height: 730,
+    width: 1360,
+    height: 900,
     minWidth: 470,
     minHeight: 580,
-    backgroundColor: '#edf2f1',
+    backgroundColor: '#060916',
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -58,6 +60,24 @@ async function boot(): Promise<void> {
       throw new Error('Untrusted renderer request.')
     }
   }
+  const agent = new AgentClient(() => supervisor.getAgentConnection(), (event) => {
+    if (!contents.isDestroyed() && contents.getURL() === rendererUrl) contents.send(AGENT_IPC.taskEvent, event)
+  })
+  contents.once('destroyed', () => agent.close())
+  for (const method of Object.keys(AGENT_ROUTES) as AgentMethod[]) {
+    ipcMain.handle(AGENT_IPC[method], (event, value: unknown) => {
+      assertTrustedRenderer(event)
+      return agent.call(method, value)
+    })
+  }
+  ipcMain.handle(AGENT_IPC.subscribeTaskEvents, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return agent.subscribe(value)
+  })
+  ipcMain.handle(AGENT_IPC.unsubscribeTaskEvents, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return agent.unsubscribe(value)
+  })
   ipcMain.handle(IPC.snapshot, (event) => {
     assertTrustedRenderer(event)
     return supervisor.getSnapshot()
@@ -69,6 +89,74 @@ async function boot(): Promise<void> {
   ipcMain.handle(IPC.inspectDesktopWindow, (event, value: unknown) => {
     assertTrustedRenderer(event)
     return supervisor.inspectDesktopWindow(value)
+  })
+  ipcMain.handle(IPC.getDesktopControlCapabilities, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.getDesktopControlCapabilities(value)
+  })
+  ipcMain.handle(IPC.invokeDesktopControl, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.invokeDesktopControl(value)
+  })
+  ipcMain.handle(IPC.setDesktopControlValue, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.setDesktopControlValue(value)
+  })
+  ipcMain.handle(IPC.listModelProviders, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.listModelProviders(value)
+  })
+  ipcMain.handle(IPC.listModelChannels, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.listModelChannels(value)
+  })
+  ipcMain.handle(IPC.createModelChannel, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.createModelChannel(value)
+  })
+  ipcMain.handle(IPC.updateModelChannel, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.updateModelChannel(value)
+  })
+  ipcMain.handle(IPC.deleteModelChannel, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.deleteModelChannel(value)
+  })
+  ipcMain.handle(IPC.testModelChannel, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.testModelChannel(value)
+  })
+  ipcMain.handle(IPC.listChannelModels, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.listChannelModels(value)
+  })
+  ipcMain.handle(IPC.getModelRouting, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.getModelRouting(value)
+  })
+  ipcMain.handle(IPC.setDefaultModel, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.setDefaultModel(value)
+  })
+  ipcMain.handle(IPC.assignAgentModel, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.assignAgentModel(value)
+  })
+  ipcMain.handle(IPC.assignTaskModel, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.assignTaskModel(value)
+  })
+  ipcMain.handle(IPC.setModelCredential, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.setModelCredential(value)
+  })
+  ipcMain.handle(IPC.deleteModelCredential, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.deleteModelCredential(value)
+  })
+  ipcMain.handle(IPC.getModelCredentialStatus, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.getModelCredentialStatus(value)
   })
 
   let windowClosing = false

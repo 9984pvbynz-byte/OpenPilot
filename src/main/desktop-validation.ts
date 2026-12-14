@@ -1,6 +1,9 @@
 import {
-  DESKTOP_LIMITS, type DesktopBounds, type DesktopControl, type DesktopError, type DesktopInspectData,
-  type DesktopInspectOptions, type DesktopListData, type DesktopListOptions, type DesktopResult, type DesktopWindow
+  DESKTOP_EXPAND_STATES, DESKTOP_LIMITS, DESKTOP_PATTERNS, DESKTOP_TOGGLE_STATES,
+  type DesktopActionData, type DesktopBounds, type DesktopCapabilitiesData,
+  type DesktopControl, type DesktopControlOptions, type DesktopControlRef, type DesktopError, type DesktopInspectData,
+  type DesktopInspectOptions, type DesktopInvokeOptions, type DesktopListData, type DesktopListOptions,
+  type DesktopObservedProperty, type DesktopResult, type DesktopSetValueOptions, type DesktopWindow
 } from '../shared/desktop-contract'
 
 type JsonRecord = Record<string, unknown>
@@ -54,6 +57,60 @@ export function parseInspectDesktopOptions(value: unknown): DesktopInspectOption
   return { target: parsed, max_depth: value.max_depth, max_nodes: value.max_nodes, timeout_ms: value.timeout_ms }
 }
 
+function runtimeId(value: unknown): value is number[] {
+  return Array.isArray(value) && value.length >= 1 && value.length <= DESKTOP_LIMITS.maxRuntimeIdLength &&
+    value.every((part) => integer(part, -0x80000000, 0x7fffffff))
+}
+
+function controlRef(value: unknown): value is DesktopControlRef {
+  return record(value) && keys(value, ['runtime_id']) && runtimeId(value.runtime_id)
+}
+
+function boundedText(value: unknown, maxLength = DESKTOP_LIMITS.maxValueLength): value is string {
+  return typeof value === 'string' && !/[\uD800-\uDFFF]/u.test(value) && !value.includes('\0') && [...value].length <= maxLength
+}
+
+function observedProperty(value: unknown): value is DesktopObservedProperty {
+  return ['name', 'value', 'toggle_state', 'expand_collapse_state', 'is_enabled'].includes(value as string)
+}
+
+function propertyValue(property: DesktopObservedProperty, value: unknown): value is string | boolean {
+  if (property === 'toggle_state') return DESKTOP_TOGGLE_STATES.includes(value as typeof DESKTOP_TOGGLE_STATES[number])
+  if (property === 'expand_collapse_state') return DESKTOP_EXPAND_STATES.includes(value as typeof DESKTOP_EXPAND_STATES[number])
+  return property === 'is_enabled' ? typeof value === 'boolean' : boundedText(value)
+}
+
+function parseControlOptions(value: unknown, extra: string[]): DesktopControlOptions | null {
+  if (!record(value) || !keys(value, ['target', 'control', 'timeout_ms', ...extra]) ||
+      !record(value.target) || !keys(value.target, ['hwnd', 'pid']) ||
+      !integer(value.target.hwnd, 1, Number.MAX_SAFE_INTEGER) || !processId(value.target.pid) ||
+      !controlRef(value.control) ||
+      !optionalInteger(value.timeout_ms, DESKTOP_LIMITS.minTimeoutMs, DESKTOP_LIMITS.maxTimeoutMs)) return null
+  return { target: { hwnd: value.target.hwnd, pid: value.target.pid },
+    control: { runtime_id: [...value.control.runtime_id] }, timeout_ms: value.timeout_ms }
+}
+
+export function parseDesktopControlOptions(value: unknown): DesktopControlOptions | null {
+  return parseControlOptions(value, [])
+}
+
+export function parseDesktopInvokeOptions(value: unknown): DesktopInvokeOptions | null {
+  const base = parseControlOptions(value, ['verification'])
+  if (!base || !record(value)) return null
+  if (value.verification === undefined) return base
+  const verification = value.verification
+  if (!record(verification) || !keys(verification, ['control', 'property', 'expected']) ||
+      !controlRef(verification.control) || !observedProperty(verification.property) ||
+      !propertyValue(verification.property, verification.expected)) return null
+  return { ...base, verification: { control: { runtime_id: [...verification.control.runtime_id] },
+    property: verification.property, expected: verification.expected } }
+}
+
+export function parseDesktopSetValueOptions(value: unknown): DesktopSetValueOptions | null {
+  const base = parseControlOptions(value, ['value'])
+  return base && record(value) && boundedText(value.value) ? { ...base, value: value.value } : null
+}
+
 function bounds(value: unknown): value is DesktopBounds {
   return record(value) && keys(value, ['left', 'top', 'right', 'bottom', 'width', 'height']) &&
     [value.left, value.top, value.right, value.bottom, value.width, value.height].every(Number.isSafeInteger)
@@ -72,9 +129,54 @@ export function listData(value: unknown): value is DesktopListData {
 }
 
 function control(value: unknown): value is DesktopControl {
-  return record(value) && keys(value, ['control_type', 'name', 'automation_id', 'class_name', 'bounds', 'children']) &&
+  return record(value) && keys(value, ['control_type', 'name', 'automation_id', 'class_name', 'bounds', 'children', 'runtime_id']) &&
     [value.control_type, value.name, value.automation_id, value.class_name].every((field) => typeof field === 'string') &&
-    bounds(value.bounds) && Array.isArray(value.children)
+    bounds(value.bounds) && Array.isArray(value.children) &&
+    (value.runtime_id === undefined || value.runtime_id === null || runtimeId(value.runtime_id))
+}
+
+export function capabilitiesData(value: unknown): value is DesktopCapabilitiesData {
+  if (!record(value) || !keys(value, ['window', 'control', 'exists', 'patterns', 'allowed_operations', 'is_enabled',
+    'is_read_only', 'is_password', 'current_value', 'value_truncated', 'pattern_errors']) ||
+      !desktopWindow(value.window) || !control(value.control) || value.control.children.length !== 0 || value.exists !== true ||
+      !record(value.patterns) || !keys(value.patterns, DESKTOP_PATTERNS) ||
+      !DESKTOP_PATTERNS.every((pattern) => typeof (value.patterns as JsonRecord)[pattern] === 'boolean' ||
+        (value.patterns as JsonRecord)[pattern] === null) ||
+      !Array.isArray(value.allowed_operations) || value.allowed_operations.length > 2 ||
+      new Set(value.allowed_operations).size !== value.allowed_operations.length ||
+      !value.allowed_operations.every((operation) => operation === 'invoke' || operation === 'set-value') ||
+      typeof value.is_enabled !== 'boolean' || typeof value.is_password !== 'boolean' ||
+      !(typeof value.is_read_only === 'boolean' || value.is_read_only === null) ||
+      !(boundedText(value.current_value) || value.current_value === null) || typeof value.value_truncated !== 'boolean' ||
+      !Array.isArray(value.pattern_errors) || value.pattern_errors.length > 16 ||
+      !value.pattern_errors.every((entry) => record(entry) && keys(entry, ['pattern', 'code']) &&
+        typeof entry.pattern === 'string' && DESKTOP_PATTERNS.includes(entry.pattern as typeof DESKTOP_PATTERNS[number]) &&
+        typeof entry.code === 'string')) return false
+  if (value.is_password && value.current_value !== null) return false
+  return value.allowed_operations.every((operation) => value.is_enabled && !value.is_password &&
+    (operation === 'invoke' ? (value.patterns as JsonRecord).InvokePattern === true
+      : (value.patterns as JsonRecord).ValuePattern === true && value.is_read_only === false))
+}
+
+export function actionData(value: unknown): value is DesktopActionData {
+  return record(value) && keys(value, ['operation', 'verification_status', 'action_performed', 'work_may_continue',
+    'observed', 'diagnostics']) && (value.operation === 'invoke' || value.operation === 'set-value') &&
+    ['VERIFIED', 'FAILED', 'UNKNOWN'].includes(value.verification_status as string) &&
+    (typeof value.action_performed === 'boolean' || value.action_performed === null) &&
+    typeof value.work_may_continue === 'boolean' &&
+    (value.observed === null || record(value.observed) && keys(value.observed, ['property', 'value']) &&
+      observedProperty(value.observed.property) && propertyValue(value.observed.property, value.observed.value)) &&
+    Array.isArray(value.diagnostics) && value.diagnostics.length <= 32 &&
+    value.diagnostics.every((entry) => record(entry) && keys(entry, ['code', 'message']) &&
+      typeof entry.code === 'string' && typeof entry.message === 'string') &&
+    (value.verification_status !== 'VERIFIED' || value.action_performed === true &&
+      value.work_may_continue === false && value.observed !== null)
+}
+
+export function verifiedActionMatches(value: DesktopActionData, options: DesktopInvokeOptions | DesktopSetValueOptions): boolean {
+  if (value.verification_status !== 'VERIFIED') return true
+  const expected = 'value' in options ? { property: 'value', expected: options.value } : options.verification
+  return expected !== undefined && value.observed?.property === expected.property && value.observed.value === expected.expected
 }
 
 export function inspectData(value: unknown): value is DesktopInspectData {
@@ -97,13 +199,15 @@ export function inspectData(value: unknown): value is DesktopInspectData {
 }
 
 function desktopError(value: unknown): value is DesktopError {
-  return record(value) && keys(value, ['code', 'message', 'work_may_continue']) &&
+  return record(value) && keys(value, ['code', 'message', 'work_may_continue', 'verification_status']) &&
     typeof value.code === 'string' && typeof value.message === 'string' &&
-    typeof value.work_may_continue === 'boolean'
+    typeof value.work_may_continue === 'boolean' &&
+    (value.verification_status === undefined || ['FAILED', 'UNKNOWN'].includes(value.verification_status as string))
 }
 
 export function parseDesktopResponse<T>(
-  value: unknown, requestId: string, httpStatus: number, dataValid: (value: unknown) => value is T
+  value: unknown, requestId: string, httpStatus: number, dataValid: (value: unknown) => value is T,
+  operation = false
 ): DesktopResult<T> | null {
   if (!record(value) || !keys(value, ['request_id', 'status', 'data', 'error']) ||
       value.request_id !== requestId) return null
@@ -111,7 +215,9 @@ export function parseDesktopResponse<T>(
     return { request_id: requestId, status: 'ok', data: value.data, error: null }
   }
   if ((httpStatus >= 200 && httpStatus < 300 || httpStatus >= 400 && httpStatus < 600) &&
-      value.status === 'error' && value.data === null && desktopError(value.error)) {
+      value.status === 'error' && value.data === null && desktopError(value.error) &&
+      (!operation || value.error.verification_status !== undefined &&
+        (value.error.verification_status === 'UNKNOWN' ? value.error.work_may_continue : !value.error.work_may_continue))) {
     return { request_id: requestId, status: 'error', data: null, error: value.error }
   }
   return null

@@ -15,18 +15,63 @@ _DWMWA_CLOAKED = 14
 _GA_ROOT = 2
 _MAX_TITLE = 512
 _MAX_CONTROL_TEXT = 256
+_MAX_VALUE_TEXT = 1024
+_MAX_LOCATOR_NODES = 2000
+_MAX_ANCESTORS = 64
+_PATTERNS = {
+    "InvokePattern": (10000, "IUIAutomationInvokePattern"),
+    "ValuePattern": (10002, "IUIAutomationValuePattern"),
+    "TextPattern": (10014, "IUIAutomationTextPattern"),
+    "SelectionPattern": (10001, "IUIAutomationSelectionPattern"),
+    "TogglePattern": (10015, "IUIAutomationTogglePattern"),
+    "ExpandCollapsePattern": (10005, "IUIAutomationExpandCollapsePattern"),
+}
+_UNSUPPORTED = frozenset((0x80040204, 0x80004002))
+_DEFINITE_REJECTION = frozenset((0x80040200, 0x80070005, 0x80070057))
+_TOGGLE_STATES = {0: "Off", 1: "On", 2: "Indeterminate"}
+_EXPAND_STATES = {0: "Collapsed", 1: "Expanded", 2: "PartiallyExpanded", 3: "LeafNode"}
 
 
 class DesktopError(Exception):
-    def __init__(self, code: str, http_status: int, message: str) -> None:
+    def __init__(self, code: str, http_status: int, message: str, *, uncertain: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.http_status = http_status
+        self.uncertain = uncertain
 
 
 def _display_text(value: str | None, maximum: int) -> str:
     # Sanitize malformed UTF-16 from a native provider before JSON encoding.
     return (value or "")[:maximum].encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _runtime_id(element: Any) -> list[int] | None:
+    try:
+        value = list(element.GetRuntimeId())
+        if 1 <= len(value) <= 32 and all(type(item) is int and -(2**31) <= item < 2**31 for item in value):
+            return value
+    except Exception:
+        pass
+    return None
+
+
+def _hresult(error: Exception) -> int | None:
+    value = getattr(error, "hresult", None)
+    return value & 0xFFFFFFFF if isinstance(value, int) else None
+
+
+def _control_node(uia: Any, element: Any) -> dict[str, Any]:
+    control = uia.Control(element=element)
+    kind = control.ControlType
+    return {
+        "control_type": uia.ControlTypeNames.get(kind, f"UnknownControl({kind})"),
+        "name": _display_text(control.Name, _MAX_CONTROL_TEXT),
+        "automation_id": _display_text(control.AutomationId, _MAX_CONTROL_TEXT),
+        "class_name": _display_text(control.ClassName, _MAX_CONTROL_TEXT),
+        "bounds": _bounds(control.BoundingRectangle),
+        "runtime_id": _runtime_id(element),
+        "children": [],
+    }
 
 
 def _bounds(rect: Any) -> dict[str, int]:
@@ -59,6 +104,25 @@ class _Win32Windows:
         self._rect = _bind(user32, "GetWindowRect", (hwnd, ctypes.POINTER(wintypes.RECT)), wintypes.BOOL)
         self._dwm_attribute = _bind(dwmapi, "DwmGetWindowAttribute", (hwnd, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD), ctypes.c_long)
         self.set_thread_dpi = _bind(user32, "SetThreadDpiAwarenessContext", (ctypes.c_void_p,), ctypes.c_void_p)
+        self._open_input_desktop = _bind(user32, "OpenInputDesktop", (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE)
+        self._desktop_information = _bind(
+            user32, "GetUserObjectInformationW",
+            (wintypes.HANDLE, integer, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)), wintypes.BOOL,
+        )
+        self._close_desktop = _bind(user32, "CloseDesktop", (wintypes.HANDLE,), wintypes.BOOL)
+
+    def require_default_desktop(self) -> None:
+        # Never switch desktops, request UIAccess, or attempt elevation. Failure to
+        # establish the current input desktop is an explicit refusal to operate.
+        desktop = self._open_input_desktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+        if not desktop:
+            raise DesktopError("DESKTOP_NOT_ALLOWED", 403, "The interactive input desktop cannot be verified.")
+        try:
+            name, needed = ctypes.create_unicode_buffer(256), wintypes.DWORD()
+            if not self._desktop_information(desktop, 2, name, ctypes.sizeof(name), ctypes.byref(needed)) or name.value.casefold() != "default":
+                raise DesktopError("DESKTOP_NOT_ALLOWED", 403, "UIA control is allowed only on the Default interactive desktop.")
+        finally:
+            self._close_desktop(desktop)
 
     def describe(self, hwnd: int) -> dict[str, Any] | None:
         if self._ancestor(hwnd, _GA_ROOT) != hwnd or not self._visible(hwnd) or self._minimized(hwnd):
@@ -116,16 +180,7 @@ class _TreeReader:
     def _visit(self, current: Any, depth: int) -> dict[str, Any] | None:
         self._attempts += 1
         try:
-            control = self._uia.Control(element=current)
-            kind = control.ControlType
-            node = {
-                "control_type": self._uia.ControlTypeNames.get(kind, f"UnknownControl({kind})"),
-                "name": _display_text(control.Name, _MAX_CONTROL_TEXT),
-                "automation_id": _display_text(control.AutomationId, _MAX_CONTROL_TEXT),
-                "class_name": _display_text(control.ClassName, _MAX_CONTROL_TEXT),
-                "bounds": _bounds(control.BoundingRectangle),
-                "children": [],
-            }
+            node = _control_node(self._uia, current)
         except Exception:
             self._inaccessible += 1
             return None
@@ -196,6 +251,7 @@ class WindowsUIA:
         self._uia: ModuleType | None = None
         self._automation: Any = None
         self._walker: Any = None
+        self._core: Any = None
 
     def __enter__(self) -> WindowsUIA:
         if sys.platform != "win32":
@@ -214,7 +270,7 @@ class WindowsUIA:
         return self
 
     def __exit__(self, *_: Any) -> None:
-        self._walker = self._automation = self._uia = None
+        self._walker = self._automation = self._uia = self._core = None
         self._uninitialize()
         self._windows.set_thread_dpi(self._dpi_context)
 
@@ -230,7 +286,7 @@ class WindowsUIA:
             core = client.GetModule("UIAutomationCore.dll")
             automation = client.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", interface=core.IUIAutomation)
             self._walker = automation.RawViewWalker
-            self._automation, self._uia = automation, uia
+            self._automation, self._uia, self._core = automation, uia, core
         except Exception:
             raise DesktopError("UIA_UNAVAILABLE", 503, "The Windows UI Automation client could not be initialized.") from None
 
@@ -263,3 +319,239 @@ class WindowsUIA:
         if not valid_element:
             raise DesktopError("CONTROL_UNAVAILABLE", 422, "The window's root UI Automation control is unavailable.")
         return {"window": window, **_TreeReader(self._uia, self._walker, max_depth, max_nodes).read(element)}
+
+    def _resolve_control(self, target: dict[str, Any], control: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+        self._windows.require_default_desktop()
+        window = self._find_window(target)
+        self._ensure_uia()
+        try:
+            root = self._automation.ElementFromHandle(window["hwnd"])
+            if not root or root.CurrentProcessId != window["pid"] or root.CurrentNativeWindowHandle != window["hwnd"]:
+                raise DesktopError("CONTROL_UNAVAILABLE", 422, "The selected window's UIA root is unavailable.")
+            stack, visits, unreadable = [(root, 0)], 0, False
+            while stack:
+                element, depth = stack.pop()
+                visits += 1
+                if visits > _MAX_LOCATOR_NODES or depth > _MAX_ANCESTORS:
+                    raise DesktopError("CONTROL_SEARCH_LIMIT", 422, "The bounded control search was exhausted; inspect a smaller window.")
+                runtime_id = _runtime_id(element)
+                if runtime_id is None:
+                    unreadable = True
+                if runtime_id == control["runtime_id"]:
+                    self._confirm_relationship(window, root, element)
+                    return window, element
+                try:
+                    child = self._walker.GetFirstChildElement(element)
+                    children = []
+                    while child:
+                        if visits + len(stack) + len(children) >= _MAX_LOCATOR_NODES:
+                            raise DesktopError("CONTROL_SEARCH_LIMIT", 422, "The bounded control search was exhausted.")
+                        children.append((child, depth + 1))
+                        child = self._walker.GetNextSiblingElement(child)
+                    stack.extend(reversed(children))
+                except DesktopError:
+                    raise
+                except Exception:
+                    unreadable = True
+            if unreadable:
+                raise DesktopError("CONTROL_UNAVAILABLE", 422, "The requested control could not be reliably located in the window.")
+            raise DesktopError("CONTROL_NOT_FOUND", 404, "The discovered control is no longer present in the selected window.")
+        except DesktopError:
+            raise
+        except Exception:
+            raise DesktopError("CONTROL_UNAVAILABLE", 422, "The selected control or window is no longer readable.") from None
+
+    def _confirm_relationship(self, window: dict[str, Any], root: Any, element: Any) -> None:
+        current = self._windows.describe(window["hwnd"])
+        if current is None or current["pid"] != window["pid"]:
+            raise DesktopError("WINDOW_NOT_FOUND", 404, "The selected HWND and PID are no longer valid.")
+        ancestor = element
+        for _ in range(_MAX_ANCESTORS + 1):
+            if not ancestor or ancestor.CurrentProcessId != window["pid"]:
+                break
+            if self._automation.CompareElements(ancestor, root):
+                return
+            ancestor = self._walker.GetParentElement(ancestor)
+        raise DesktopError("CONTROL_TARGET_MISMATCH", 422, "The control does not belong to the selected window and process.")
+
+    def _get_pattern(self, element: Any, name: str) -> Any:
+        pattern_id, interface = _PATTERNS[name]
+        try:
+            raw = element.GetCurrentPattern(pattern_id)
+            return raw.QueryInterface(getattr(self._core, interface)) if raw else None
+        except Exception as exc:
+            if _hresult(exc) in _UNSUPPORTED:
+                return None
+            raise DesktopError("PATTERN_QUERY_FAILED", 422, "The control's UIA Pattern could not be read.") from None
+
+    def _required_pattern(self, element: Any, name: str) -> Any:
+        pattern = self._get_pattern(element, name)
+        if pattern is None:
+            raise DesktopError("PATTERN_UNSUPPORTED", 422, f"The control does not support {name}.")
+        return pattern
+
+    def capabilities(self, target: dict[str, Any], control: dict[str, Any]) -> dict[str, Any]:
+        window, element = self._resolve_control(target, control)
+        try:
+            node = _control_node(self._uia, element)
+            enabled, password = bool(element.CurrentIsEnabled), bool(element.CurrentIsPassword)
+        except Exception:
+            raise DesktopError("CONTROL_UNAVAILABLE", 422, "The selected control's state is no longer readable.") from None
+        patterns: dict[str, bool | None] = {}
+        native_patterns: dict[str, Any] = {}
+        errors = []
+        for name in _PATTERNS:
+            try:
+                native_patterns[name] = self._get_pattern(element, name)
+                patterns[name] = native_patterns[name] is not None
+            except DesktopError as exc:
+                patterns[name] = None
+                errors.append({"pattern": name, "code": exc.code})
+        value, read_only, truncated = None, None, False
+        value_pattern = native_patterns.get("ValuePattern")
+        if value_pattern is not None:
+            try:
+                read_only = bool(value_pattern.CurrentIsReadOnly)
+            except Exception:
+                errors.append({"pattern": "ValuePattern", "code": "VALUE_STATE_UNAVAILABLE"})
+            if not password:
+                try:
+                    actual = value_pattern.CurrentValue
+                    if not isinstance(actual, str):
+                        raise TypeError("Invalid provider text")
+                    value, truncated = _display_text(actual, _MAX_VALUE_TEXT), len(actual) > _MAX_VALUE_TEXT
+                except Exception:
+                    errors.append({"pattern": "ValuePattern", "code": "VALUE_READ_FAILED"})
+        allowed = []
+        if enabled and not password:
+            if patterns["InvokePattern"] is True:
+                allowed.append("invoke")
+            if patterns["ValuePattern"] is True and read_only is False:
+                allowed.append("set-value")
+        return {
+            "window": window, "control": node, "exists": True, "patterns": patterns,
+            "allowed_operations": allowed, "is_enabled": enabled, "is_read_only": read_only,
+            "is_password": password, "current_value": value, "value_truncated": truncated, "pattern_errors": errors,
+        }
+
+    def _action_access(self, element: Any) -> None:
+        try:
+            if element.CurrentIsPassword:
+                raise DesktopError("PASSWORD_CONTROL", 403, "Password controls cannot be operated on.")
+            if not element.CurrentIsEnabled:
+                raise DesktopError("CONTROL_DISABLED", 422, "The selected control is disabled.")
+        except DesktopError:
+            raise
+        except Exception:
+            raise DesktopError("CONTROL_UNAVAILABLE", 422, "The control's current access state could not be verified.") from None
+
+    @staticmethod
+    def _action_result(
+        operation: str, status: str, performed: bool | None, code: str, message: str,
+        *, observed: dict[str, Any] | None = None, may_continue: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "operation": operation, "verification_status": status, "action_performed": performed,
+            "work_may_continue": may_continue, "observed": observed,
+            "diagnostics": [{"code": code, "message": message}],
+        }
+
+    def _read_property(self, element: Any, property_name: str) -> str | bool:
+        if element.CurrentIsPassword:
+            raise DesktopError("PASSWORD_CONTROL", 403, "Password control values cannot be read.")
+        if property_name == "name":
+            return element.CurrentName
+        if property_name == "is_enabled":
+            return bool(element.CurrentIsEnabled)
+        if property_name == "value":
+            return self._required_pattern(element, "ValuePattern").CurrentValue
+        if property_name == "toggle_state":
+            return _TOGGLE_STATES[self._required_pattern(element, "TogglePattern").CurrentToggleState]
+        if property_name == "expand_collapse_state":
+            return _EXPAND_STATES[self._required_pattern(element, "ExpandCollapsePattern").CurrentExpandCollapseState]
+        raise DesktopError("INVALID_REQUEST", 422, "Unknown verification property.")
+
+    def _verify(
+        self, operation: str, target: dict[str, Any], control: dict[str, Any], property_name: str, expected: str | bool,
+        *, before: str | bool | None = None,
+    ) -> dict[str, Any]:
+        try:
+            _, element = self._resolve_control(target, control)
+            actual = self._read_property(element, property_name)
+            if type(actual) is not (bool if property_name == "is_enabled" else str):
+                raise TypeError("Invalid provider property")
+            observed = {"property": property_name, "value": _display_text(actual, _MAX_VALUE_TEXT) if isinstance(actual, str) else actual}
+            # Compare the original value, never a truncated or sanitized display value.
+            if type(actual) is type(expected) and actual == expected:
+                if operation == "invoke" and type(before) is type(expected) and before == expected:
+                    return self._action_result(
+                        operation, "UNKNOWN", True, "VERIFICATION_ALREADY_SATISFIED",
+                        "The expected state already existed before Invoke; no observable effect can be established. Inspect the current state before any further action.",
+                        observed=observed,
+                    )
+                return self._action_result(operation, "VERIFIED", True, "STATE_MATCHED", "The freshly read control state matches the expectation.", observed=observed)
+            return self._action_result(operation, "FAILED", True, "STATE_MISMATCH", "The freshly read control state differs from the expectation.", observed=observed)
+        except Exception:
+            return self._action_result(
+                operation, "UNKNOWN", True, "VERIFICATION_UNAVAILABLE",
+                "The action returned, but its result could not be read. Check the current state before any further action.",
+            )
+
+    def _native_failure(self, operation: str, error: Exception) -> dict[str, Any]:
+        if _hresult(error) in _DEFINITE_REJECTION:
+            return self._action_result(operation, "FAILED", False, "ACTION_REJECTED", "Windows explicitly rejected the action.")
+        return self._action_result(
+            operation, "UNKNOWN", None, "ACTION_OUTCOME_UNKNOWN",
+            "The native action raised an error after it was called; it may have taken effect. Read the current state and do not automatically repeat it.",
+            may_continue=True,
+        )
+
+    def invoke(
+        self, target: dict[str, Any], control: dict[str, Any], verification: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        _, element = self._resolve_control(target, control)
+        self._action_access(element)
+        pattern = self._required_pattern(element, "InvokePattern")
+        before = None
+        if verification is not None:
+            try:
+                _, observer = self._resolve_control(target, verification["control"])
+                before = self._read_property(observer, verification["property"])
+                if type(before) is not (bool if verification["property"] == "is_enabled" else str):
+                    raise TypeError("Invalid provider property")
+            except DesktopError:
+                raise
+            except Exception:
+                raise DesktopError("VERIFICATION_UNAVAILABLE", 422, "The proposed verification state is not readable before the action.") from None
+            # Reading the observer may take time. Resolve and check the action target again.
+            _, element = self._resolve_control(target, control)
+            self._action_access(element)
+            pattern = self._required_pattern(element, "InvokePattern")
+        self._windows.require_default_desktop()
+        try:
+            pattern.Invoke()
+        except Exception as exc:
+            return self._native_failure("invoke", exc)
+        if verification is None:
+            return self._action_result(
+                "invoke", "UNKNOWN", True, "NO_VERIFICATION_CONDITION",
+                "Invoke returned; no readable expected result was supplied. Inspect the current state before any further action.",
+            )
+        return self._verify("invoke", target, verification["control"], verification["property"], verification["expected"], before=before)
+
+    def set_value(self, target: dict[str, Any], control: dict[str, Any], value: str) -> dict[str, Any]:
+        _, element = self._resolve_control(target, control)
+        self._action_access(element)
+        pattern = self._required_pattern(element, "ValuePattern")
+        try:
+            read_only = bool(pattern.CurrentIsReadOnly)
+        except Exception:
+            raise DesktopError("VALUE_STATE_UNAVAILABLE", 422, "The control's read-only state could not be verified.") from None
+        if read_only:
+            raise DesktopError("CONTROL_READ_ONLY", 422, "The selected ValuePattern is read-only.")
+        self._windows.require_default_desktop()
+        try:
+            pattern.SetValue(value)
+        except Exception as exc:
+            return self._native_failure("set-value", exc)
+        return self._verify("set-value", target, control, "value", value)

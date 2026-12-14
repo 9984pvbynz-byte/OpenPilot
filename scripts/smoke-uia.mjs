@@ -36,12 +36,12 @@ async function readOwnedWindow(name) {
   `, { OPENPILOT_SMOKE_FIXTURE: name }))
 }
 
-export async function launchNotepadFixture(directory, eventually) {
+export async function launchNotepadFixture(directory, eventually, initialValue = '') {
   const existing = Number(await runWindows('$notepads.Count'))
   assert.equal(existing, 0, 'Close existing Notepad windows before running the smoke test; they will not be modified')
   const name = `OpenPilot-UIA-${randomUUID().slice(0, 8)}.txt`
   const file = join(directory, name)
-  await writeFile(file, '', { flag: 'wx' })
+  await writeFile(file, initialValue, { flag: 'wx' })
   const notepad = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'notepad.exe')
   const child = spawn(notepad, [file], { stdio: 'ignore' })
   await once(child, 'spawn')
@@ -50,6 +50,7 @@ export async function launchNotepadFixture(directory, eventually) {
   let window
   return {
     name,
+    initialValue,
     async wait() {
       window = await eventually('unique Notepad fixture window is visible', () => readOwnedWindow(name), fixtureMs)
       return window
@@ -77,9 +78,22 @@ export async function launchNotepadFixture(directory, eventually) {
         OPENPILOT_SMOKE_START: window.start,
       })
       assert.notEqual(result, 'changed', 'The Notepad fixture changed and was left open')
-      if (result === 'closing') {
-        await eventually('the Notepad fixture window closed without force', async () => !(await readOwnedWindow(name)), fixtureMs)
-      }
+      assert.ok(result === 'closing' || result === 'gone', 'The owned Notepad received one close request or had already exited')
+      await eventually('the owned Notepad process and window exited without force', async () => {
+        return await runWindows(`
+          $instance = Get-Process -Id ([int]$env:OPENPILOT_SMOKE_PID) -ErrorAction SilentlyContinue
+          $sameInstance = $instance -and [string]$instance.StartTime.ToFileTimeUtc() -eq $env:OPENPILOT_SMOKE_START
+          $sameWindow = @($notepads | Where-Object {
+            $_.MainWindowHandle.ToInt64() -eq [long]$env:OPENPILOT_SMOKE_HWND
+          }).Count -ne 0
+          if (-not $sameInstance -and -not $sameWindow) { 'gone' } else { 'present' }
+        `, {
+          OPENPILOT_SMOKE_PID: String(window.pid),
+          OPENPILOT_SMOKE_HWND: String(window.hwnd),
+          OPENPILOT_SMOKE_START: window.start,
+        }) === 'gone'
+      }, fixtureMs)
+      console.info(`PASS Owned Notepad PID ${window.pid} and HWND ${window.hwnd} exited without force; session recovery records were not modified`)
     },
   }
 }
@@ -105,6 +119,10 @@ export async function verifyNotepadDiscovery({ evaluate, eventually, notepad, ru
   const owned = await notepad.wait()
   const name = JSON.stringify(notepad.name)
   const identity = { hwnd: owned.hwnd, pid: owned.pid }
+  // The product shell may place the existing control panel behind desktop navigation.
+  await evaluate(`document.querySelector('[data-testid="nav-desktop"]')?.click()`)
+  await eventually('the actual desktop discovery form is visible', () => evaluate(
+    `Boolean(document.querySelector('[data-testid="desktop-title-filter"]')?.getClientRects().length)`), fixtureMs)
   for (const path of ['/v1/desktop/windows/list', '/v1/desktop/inspect']) {
     for (const badAuth of [{}, { authorization: 'Bearer not-the-session-token' }]) {
       const denied = await fetch(`http://127.0.0.1:${runtimePort}${path}`, {
@@ -191,4 +209,10 @@ export async function verifyNotepadDiscovery({ evaluate, eventually, notepad, ru
     warnings: inspected.data.warnings,
     editor_path: path.map(({ children, ...node }) => node),
   }, null, 2))
+  await evaluate(`document.querySelector('[data-testid="nav-home"]').click()`)
+  await eventually('real inspection summary reaches the product home', () => evaluate(
+    `document.querySelector('[data-testid="observed-context"]')?.textContent.includes(${JSON.stringify(fixture.title)})`), fixtureMs)
+  await evaluate(`document.querySelector('[data-testid="nav-desktop"]').click()`)
+  console.info('PASS Real Notepad inspection summary is shared with the product home')
+  return { identity, editor, window: fixture, fixtureName: notepad.name }
 }

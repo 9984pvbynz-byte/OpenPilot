@@ -6,9 +6,16 @@ import { isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { RuntimeSnapshot } from '../shared/runtime-contract'
-import { parseInspectDesktopOptions, parseListDesktopOptions } from './desktop-validation'
+import type { ModelMethod } from '../shared/model-contract'
+import { modelFailure, parseModelRequest } from './model-validation'
+import { sendModelRequest } from './model-transport'
 import {
-  checkHealth, desktopFailure, inspectDesktopWindow, listDesktopWindows, openRuntimeChannel, parseRuntimeAddress
+  parseDesktopControlOptions, parseDesktopInvokeOptions, parseDesktopSetValueOptions,
+  parseInspectDesktopOptions, parseListDesktopOptions
+} from './desktop-validation'
+import {
+  checkHealth, desktopFailure, getDesktopControlCapabilities, inspectDesktopWindow, invokeDesktopControl,
+  listDesktopWindows, openRuntimeChannel, parseRuntimeAddress, setDesktopControlValue
 } from './runtime-transport'
 
 const START_TIMEOUT = 15_000
@@ -63,6 +70,11 @@ export class RuntimeSupervisor {
     return this.snapshot
   }
 
+  getAgentConnection(): { port: number; token: string; signal: AbortSignal } | null {
+    const port = this.connectedPort()
+    return port ? { port, token: this.token, signal: this.lifetime.signal } : null
+  }
+
   async listDesktopWindows(value: unknown) {
     const requestId = randomUUID()
     const options = parseListDesktopOptions(value)
@@ -79,6 +91,59 @@ export class RuntimeSupervisor {
     const port = this.connectedPort()
     if (!port) return desktopFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 尚未连接。')
     return inspectDesktopWindow(port, this.token, this.lifetime.signal, requestId, options)
+  }
+
+  async getDesktopControlCapabilities(value: unknown) {
+    const requestId = randomUUID()
+    const options = parseDesktopControlOptions(value)
+    if (!options) return desktopFailure(requestId, 'INVALID_REQUEST', '控件能力检测参数不合法。')
+    const port = this.connectedPort()
+    if (!port) return desktopFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 尚未连接。')
+    return getDesktopControlCapabilities(port, this.token, this.lifetime.signal, requestId, options)
+  }
+
+  async invokeDesktopControl(value: unknown) {
+    const requestId = randomUUID()
+    const options = parseDesktopInvokeOptions(value)
+    if (!options) return desktopFailure(requestId, 'INVALID_REQUEST', '控件 Invoke 参数不合法。', false, 'FAILED')
+    const port = this.connectedPort()
+    if (!port) return desktopFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 尚未连接。', false, 'FAILED')
+    return invokeDesktopControl(port, this.token, this.lifetime.signal, requestId, options)
+  }
+
+  async setDesktopControlValue(value: unknown) {
+    const requestId = randomUUID()
+    const options = parseDesktopSetValueOptions(value)
+    if (!options) return desktopFailure(requestId, 'INVALID_REQUEST', '控件 SetValue 参数不合法。', false, 'FAILED')
+    const port = this.connectedPort()
+    if (!port) return desktopFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 尚未连接。', false, 'FAILED')
+    return setDesktopControlValue(port, this.token, this.lifetime.signal, requestId, options)
+  }
+
+  listModelProviders(value: unknown) { return this.modelRequest('listModelProviders', value) }
+  listModelChannels(value: unknown) { return this.modelRequest('listModelChannels', value) }
+  createModelChannel(value: unknown) { return this.modelRequest('createModelChannel', value) }
+  updateModelChannel(value: unknown) { return this.modelRequest('updateModelChannel', value) }
+  deleteModelChannel(value: unknown) { return this.modelRequest('deleteModelChannel', value) }
+  testModelChannel(value: unknown) { return this.modelRequest('testModelChannel', value) }
+  listChannelModels(value: unknown) { return this.modelRequest('listChannelModels', value) }
+  getModelRouting(value: unknown) { return this.modelRequest('getModelRouting', value) }
+  setDefaultModel(value: unknown) { return this.modelRequest('setDefaultModel', value) }
+  assignAgentModel(value: unknown) { return this.modelRequest('assignAgentModel', value) }
+  assignTaskModel(value: unknown) { return this.modelRequest('assignTaskModel', value) }
+  setModelCredential(_value: unknown) {
+    return Promise.resolve(modelFailure(randomUUID(), 'CREDENTIAL_INPUT_REQUIRES_MAIN', '密钥只能通过受控主进程凭证流程设置。'))
+  }
+  deleteModelCredential(value: unknown) { return this.modelRequest('deleteModelCredential', value) }
+  getModelCredentialStatus(value: unknown) { return this.modelRequest('getModelCredentialStatus', value) }
+
+  private async modelRequest<K extends ModelMethod>(method: K, value: unknown) {
+    const requestId = randomUUID()
+    const options = parseModelRequest(method, value)
+    if (!options) return modelFailure(requestId, 'INVALID_REQUEST', '模型参数不合法。')
+    const port = this.connectedPort()
+    if (!port) return modelFailure(requestId, 'RUNTIME_UNAVAILABLE', 'Runtime 尚未连接。')
+    return sendModelRequest(port, this.token, this.lifetime.signal, requestId, method, options)
   }
 
   private connectedPort(): number | undefined {

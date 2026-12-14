@@ -12,7 +12,9 @@
     "start": "electron .",
     "test": "vitest run",
     "test:desktop": "npm run build && node scripts/smoke-desktop.mjs",
-    "test:uia": "npm run build && node scripts/smoke-desktop.mjs --uia"
+    "test:uia": "npm run build && node scripts/smoke-desktop.mjs --uia",
+    "test:control": "npm run build && node scripts/smoke-desktop.mjs --control",
+    "test:agent": "npm run build && node scripts/smoke-desktop.mjs --agent"
   },
   "dependencies": {
     "react": "^19.2.0",

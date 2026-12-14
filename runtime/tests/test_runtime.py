@@ -5,7 +5,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from queue import Empty, Queue
@@ -27,6 +27,7 @@ class Runtime:
     port: int
     pid: int
     token: str
+    log_lines: list[str] = field(default_factory=list)
 
     @property
     def websocket_url(self) -> str:
@@ -53,10 +54,19 @@ def run_runtime(command: list[str] = COMMAND) -> Iterator[Runtime]:
     token = secrets.token_hex(32)
     with subprocess.Popen(
         command, cwd=RUNTIME_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
     ) as process:
         assert process.stdin and process.stdout and process.stderr
         startup: Queue[str] = Queue()
+        log_lines: list[str] = []
+
+        def read_logs() -> None:
+            # A Windows pipe is small; continuously drain it like Electron Main does.
+            # Otherwise larger integration suites can block the Runtime's logger.
+            log_lines.extend(process.stderr)
+
+        log_reader = Thread(target=read_logs, daemon=True)
+        log_reader.start()
         def read_startup() -> None:
             for _ in range(2):
                 startup.put(process.stdout.readline())
@@ -71,7 +81,8 @@ def run_runtime(command: list[str] = COMMAND) -> Iterator[Runtime]:
             except Empty:
                 pytest.fail("Runtime did not announce readiness")
             if not line:
-                pytest.fail(f"Runtime exited before readiness: {process.stderr.read()}")
+                log_reader.join(timeout=TIMEOUT)
+                pytest.fail(f"Runtime exited before readiness: {''.join(log_lines)}")
             assert token not in process_line + line
             identity = json.loads(process_line)
             ready = json.loads(line)
@@ -80,7 +91,7 @@ def run_runtime(command: list[str] = COMMAND) -> Iterator[Runtime]:
             assert ready["protocolVersion"] == 1
             assert 0 < ready["port"] < 65536
             assert ready["pid"] > 0
-            yield Runtime(process, ready["port"], ready["pid"], token)
+            yield Runtime(process, ready["port"], ready["pid"], token, log_lines)
         finally:
             if not process.stdin.closed:
                 process.stdin.close()
@@ -90,7 +101,8 @@ def run_runtime(command: list[str] = COMMAND) -> Iterator[Runtime]:
                 process.kill()
                 process.wait(timeout=TIMEOUT)
                 pytest.fail("Runtime did not shut down on stdin EOF")
-            logs = process.stderr.read()
+            log_reader.join(timeout=TIMEOUT)
+            logs = "".join(log_lines)
             assert token not in logs
             assert returncode == 0, logs
 

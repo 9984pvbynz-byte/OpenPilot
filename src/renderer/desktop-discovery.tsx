@@ -3,34 +3,44 @@ import {
   DESKTOP_LIMITS, type DesktopBounds, type DesktopControl, type DesktopError,
   type DesktopInspectData, type DesktopListData, type DesktopWindow,
 } from '../shared/desktop-contract';
+import { DesktopControlPanel } from './desktop-control';
+import type { DesktopObservation } from './product-state';
 
 function describeBounds(bounds: DesktopBounds): string {
   return `(${bounds.left}, ${bounds.top}) · ${bounds.width} × ${bounds.height}`;
 }
 
-function ControlNode({ node, depth = 0 }: { node: DesktopControl; depth?: number }) {
+function ControlNode({ node, depth = 0, selected, disabled, select }: {
+  node: DesktopControl; depth?: number; selected: DesktopControl | null; disabled: boolean; select: (node: DesktopControl) => void;
+}) {
   return (
     <li>
       <div className="desktop-control" style={{ paddingInlineStart: depth * 12 }}
         data-testid="desktop-control-node" data-control-type={node.control_type}
-        data-automation-id={node.automation_id} data-class-name={node.class_name}>
-        <span><code>{node.control_type}</code> {node.name || '（无名称）'}</span>
+        data-automation-id={node.automation_id} data-class-name={node.class_name} data-runtime-id={JSON.stringify(node.runtime_id)}>
+        <button type="button" className="desktop-control-select" data-testid="control-select"
+          data-runtime-id={JSON.stringify(node.runtime_id)} disabled={disabled || !node.runtime_id}
+          aria-pressed={selected === node} onClick={() => select(node)}>
+          <code>{node.control_type}</code> {node.name || '（无名称）'}
+        </button>
         <small>AutomationId：{node.automation_id || '—'} · ClassName：{node.class_name || '—'}</small>
-        <small>{describeBounds(node.bounds)}</small>
+        <small>{describeBounds(node.bounds)}{!node.runtime_id && ' · 无法取得控件标识，仅可查看'}</small>
       </div>
       {node.children.length > 0 && (
-        <ul>{node.children.map((child, index) => <ControlNode key={index} node={child} depth={depth + 1} />)}</ul>
+        <ul>{node.children.map((child, index) => <ControlNode key={index} node={child} depth={depth + 1}
+          selected={selected} disabled={disabled} select={select} />)}</ul>
       )}
     </li>
   );
 }
 
-export function DesktopDiscovery({ connected }: { connected: boolean }) {
+export function DesktopDiscovery({ connected, onObserved }: { connected: boolean; onObserved?: (observation: DesktopObservation) => void }) {
   const [title, setTitle] = useState('');
   const [listing, setListing] = useState<DesktopListData | null>(null);
   const [inspection, setInspection] = useState<DesktopInspectData | null>(null);
+  const [selectedControl, setSelectedControl] = useState<DesktopControl | null>(null);
   const [problem, setProblem] = useState<DesktopError | null>(null);
-  const [busy, setBusy] = useState<'listing' | 'inspecting' | null>(null);
+  const [busy, setBusy] = useState<'listing' | 'inspecting' | 'controlling' | null>(null);
   const pending = useRef(false);
 
   async function perform(kind: 'listing' | 'inspecting', operation: () => Promise<void>) {
@@ -39,6 +49,7 @@ export function DesktopDiscovery({ connected }: { connected: boolean }) {
     setBusy(kind);
     setProblem(null);
     setInspection(null);
+    setSelectedControl(null);
     try {
       await operation();
     } catch {
@@ -55,7 +66,10 @@ export function DesktopDiscovery({ connected }: { connected: boolean }) {
       setListing(null);
       const filter = title.trim();
       const result = await window.openPilot.listDesktopWindows(filter ? { title: filter } : {});
-      if (result.status === 'ok') setListing(result.data);
+      if (result.status === 'ok') {
+        setListing(result.data);
+        onObserved?.({ kind: 'windows', count: result.data.windows.length, truncated: result.data.truncated, observedAt: Date.now() });
+      }
       else setProblem(result.error);
     });
   }
@@ -63,15 +77,18 @@ export function DesktopDiscovery({ connected }: { connected: boolean }) {
   function inspectWindow({ hwnd, pid }: DesktopWindow) {
     void perform('inspecting', async () => {
       const result = await window.openPilot.inspectDesktopWindow({ target: { hwnd, pid } });
-      if (result.status === 'ok') setInspection(result.data);
+      if (result.status === 'ok') {
+        setInspection(result.data);
+        onObserved?.({ kind: 'inspection', window: result.data.window, nodeCount: result.data.node_count, truncated: result.data.truncated, observedAt: Date.now() });
+      }
       else setProblem(result.error);
     });
   }
 
   return (
     <section className="desktop-discovery" aria-labelledby="desktop-heading" aria-busy={busy !== null}>
-      <h2 id="desktop-heading">桌面控件发现</h2>
-      <p>按窗口标题筛选，选择窗口即可查看可访问的控件。</p>
+      <h2 id="desktop-heading">桌面控件操作</h2>
+      <p>先选择窗口和控件，再检测能力、执行操作并查看验证结果。</p>
       <form onSubmit={listWindows}>
         <label htmlFor="desktop-title-filter">窗口标题（可选）</label>
         <div className="desktop-search">
@@ -82,7 +99,7 @@ export function DesktopDiscovery({ connected }: { connected: boolean }) {
         </div>
       </form>
 
-      {busy && <p role="status">{busy === 'listing' ? '正在查找窗口…' : '正在读取控件树…'}</p>}
+      {busy && <p role="status">{busy === 'listing' ? '正在查找窗口…' : busy === 'inspecting' ? '正在读取控件树…' : '正在处理控件请求…'}</p>}
       {problem && <p className="issue" role="alert" data-testid="desktop-error" data-error-code={problem.code}>
         {problem.message}{problem.work_may_continue && ' 底层操作可能仍在运行。'}
       </p>}
@@ -111,8 +128,11 @@ export function DesktopDiscovery({ connected }: { connected: boolean }) {
           {inspection.truncated && <p>已达到读取上限，控件树只显示部分结果。</p>}
           {inspection.warnings.map(({ code, count }) => <p key={code}>有 {count} 处控件信息无法读取。</p>)}
           <ul className="desktop-tree" data-testid="desktop-tree" tabIndex={0} aria-label="控件树">
-            <ControlNode node={inspection.root} />
+            <ControlNode node={inspection.root} selected={selectedControl} disabled={!connected || busy !== null} select={setSelectedControl} />
           </ul>
+          {selectedControl?.runtime_id && <DesktopControlPanel key={JSON.stringify(selectedControl.runtime_id)}
+            node={selectedControl} inspection={inspection} connected={connected}
+            onBusyChange={(pending) => setBusy(pending ? 'controlling' : null)} />}
         </div>
       )}
     </section>

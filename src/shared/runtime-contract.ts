@@ -1,6 +1,9 @@
 import type {
-  DesktopInspectData, DesktopInspectOptions, DesktopListData, DesktopListOptions, DesktopResult
+  DesktopActionData, DesktopCapabilitiesData, DesktopControlOptions, DesktopInspectData, DesktopInspectOptions,
+  DesktopInvokeOptions, DesktopListData, DesktopListOptions, DesktopResult, DesktopSetValueOptions
 } from './desktop-contract'
+import type { ModelBridge } from './model-contract'
+import type { AgentBridge } from './agent-contract'
 
 export const PROTOCOL_VERSION = 1
 
@@ -23,14 +26,34 @@ export const IPC = {
   snapshot: 'openpilot:runtime-snapshot',
   changed: 'openpilot:runtime-changed',
   listDesktopWindows: 'openpilot:desktop-windows-list',
-  inspectDesktopWindow: 'openpilot:desktop-inspect'
+  inspectDesktopWindow: 'openpilot:desktop-inspect',
+  getDesktopControlCapabilities: 'openpilot:desktop-control-capabilities',
+  invokeDesktopControl: 'openpilot:desktop-control-invoke',
+  setDesktopControlValue: 'openpilot:desktop-control-set-value',
+  listModelProviders: 'openpilot:model-providers-list',
+  listModelChannels: 'openpilot:model-channels-list',
+  createModelChannel: 'openpilot:model-channels-create',
+  updateModelChannel: 'openpilot:model-channels-update',
+  deleteModelChannel: 'openpilot:model-channels-delete',
+  testModelChannel: 'openpilot:model-channels-test',
+  listChannelModels: 'openpilot:model-models-list',
+  getModelRouting: 'openpilot:model-routing-get',
+  setDefaultModel: 'openpilot:model-routing-default',
+  assignAgentModel: 'openpilot:model-routing-role',
+  assignTaskModel: 'openpilot:model-routing-task',
+  setModelCredential: 'openpilot:model-credentials-set',
+  deleteModelCredential: 'openpilot:model-credentials-delete',
+  getModelCredentialStatus: 'openpilot:model-credentials-status'
 } as const
 
-export interface OpenPilotBridge {
+export interface OpenPilotBridge extends ModelBridge, AgentBridge {
   getRuntimeSnapshot(): Promise<RuntimeSnapshot>
   onRuntimeSnapshot(callback: (snapshot: RuntimeSnapshot) => void): () => void
   listDesktopWindows(options?: DesktopListOptions): Promise<DesktopResult<DesktopListData>>
   inspectDesktopWindow(options: DesktopInspectOptions): Promise<DesktopResult<DesktopInspectData>>
+  getDesktopControlCapabilities(options: DesktopControlOptions): Promise<DesktopResult<DesktopCapabilitiesData>>
+  invokeDesktopControl(options: DesktopInvokeOptions): Promise<DesktopResult<DesktopActionData>>
+  setDesktopControlValue(options: DesktopSetValueOptions): Promise<DesktopResult<DesktopActionData>>
 }
 
 declare global {

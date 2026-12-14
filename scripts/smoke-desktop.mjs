@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { verifyFrontend } from './smoke-frontend.mjs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -6,11 +7,13 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { launchNotepadFixture, verifyNotepadDiscovery } from './smoke-uia.mjs'
+import { launchNativeControlFixture, verifyNativeControls, verifyNotepadControl } from './smoke-control.mjs'
+import { verifyAgentNotepad } from './smoke-agent.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const electron = createRequire(import.meta.url)('electron')
@@ -102,6 +105,7 @@ const verifyRendererBoundary = `
   (async () => {
     const bridge = window.openPilot
     const snapshot = await bridge.getRuntimeSnapshot()
+    const providers = await bridge.listModelProviders({})
     return {
       processType: typeof window.process,
       requireType: typeof window.require,
@@ -110,6 +114,7 @@ const verifyRendererBoundary = `
       health: snapshot.health,
       messageType: snapshot.message?.type,
       messageKeys: Object.keys(snapshot.message ?? {}).sort(),
+      providers,
     }
   })()
 `
@@ -171,7 +176,7 @@ async function smoke(scenario) {
   const profile = await mkdtemp(join(tmpdir(), 'openpilot-smoke-'))
   const renderer = scenario === 'renderer-failure' ? await holdRendererRequest() : null
   const crashRuntime = scenario === 'runtime-crash'
-  const env = { ...process.env, ELECTRON_ENABLE_LOGGING: '1' }
+  const env = { ...process.env, ELECTRON_ENABLE_LOGGING: '1', LOCALAPPDATA: profile }
   delete env.ELECTRON_RUN_AS_NODE
   delete env.ELECTRON_RENDERER_URL
   if (renderer) env.ELECTRON_RENDERER_URL = renderer.url
@@ -193,6 +198,7 @@ async function smoke(scenario) {
   let exitProbeError
   let page
   let notepad
+  let nativeFixture
   desktop.once('error', (error) => { launchError = error })
   desktop.once('exit', () => {
     if (!runtime) return
@@ -252,33 +258,60 @@ async function smoke(scenario) {
     }, startupMs)
     const pageUrl = new URL(target.webSocketDebuggerUrl)
     assert.equal(pageUrl.host, debugOrigin.host, 'DevTools page is on the test loopback port')
-    page = await connectDebug(pageUrl, scenario === 'notepad' ? 15_000 : undefined)
+    page = await connectDebug(pageUrl, ['notepad', 'notepad-control', 'native-control', 'agent'].includes(scenario) ? 20_000 : undefined)
 
     await eventually('React displays the successful health and WebSocket event', async () => {
       const state = await evaluate(page, readDisplayedStatus)
       return state.state === 'connected' && state.health === 'ok' && state.message?.includes('runtime.ready')
     }, startupMs)
+    if (scenario === 'normal' && process.argv.includes('--frontend')) {
+      await verifyFrontend({ page, evaluate, eventually, root })
+    }
     const boundary = await evaluate(page, verifyRendererBoundary)
     assert.equal(boundary.processType, 'undefined')
     assert.equal(boundary.requireType, 'undefined')
     assert.deepEqual(boundary.bridgeKeys, [
       'getRuntimeSnapshot', 'inspectDesktopWindow', 'listDesktopWindows', 'onRuntimeSnapshot',
-    ])
+      'getDesktopControlCapabilities', 'invokeDesktopControl', 'setDesktopControlValue',
+      'listModelProviders', 'listModelChannels', 'createModelChannel', 'updateModelChannel',
+      'deleteModelChannel', 'testModelChannel', 'listChannelModels', 'getModelRouting',
+      'setDefaultModel', 'assignAgentModel', 'assignTaskModel', 'setModelCredential',
+      'deleteModelCredential', 'getModelCredentialStatus',
+      'createAgentTask', 'getAgentTask', 'listAgentTasks', 'getAgentTaskEvents',
+      'pauseAgentTask', 'resumeAgentTask', 'cancelAgentTask', 'verifyAgentTask', 'recoverAgentTask',
+      'prepareAgentStep', 'executeAgentStep', 'listAgentAuthorizations', 'decideAgentAuthorization', 'listAgentTools',
+      'subscribeTaskEvents', 'unsubscribeTaskEvents', 'onTaskEvent',
+    ].sort())
     assert.deepEqual(boundary.snapshotKeys, ['error', 'health', 'message', 'revision', 'status'])
     assert.equal(boundary.health, 'ok')
     assert.equal(boundary.messageType, 'runtime.ready')
     assert.deepEqual(boundary.messageKeys, ['protocolVersion', 'timestamp', 'type'])
+    assert.equal(boundary.providers.status, 'ok', 'Model registry is reachable through the authenticated fixed bridge')
+    assert.equal(boundary.providers.data.providers.length, 5)
+    assert.equal(boundary.providers.data.providers.find(({ id }) => id === 'openai-compatible').status, 'implemented_unverified')
+    assert.equal(boundary.providers.data.providers.filter(({ status }) => status === 'planned').length, 4)
     const anonymous = await fetch(`http://${loopback}:${runtime.port}/health`, {
       signal: AbortSignal.timeout(2_000),
     })
     assert.equal(anonymous.status, 401, 'An unauthenticated health request is rejected')
     await anonymous.body?.cancel()
 
-    if (scenario === 'notepad') {
-      notepad = await launchNotepadFixture(profile, eventually)
-      await verifyNotepadDiscovery({
+    if (scenario === 'notepad' || scenario === 'notepad-control' || scenario === 'agent') {
+      notepad = await launchNotepadFixture(profile, eventually, scenario === 'agent' ? 'OpenPilot owned baseline 2.0' : '')
+      const discovered = await verifyNotepadDiscovery({
         evaluate: (expression) => evaluate(page, expression), eventually, notepad, runtimePort: runtime.port,
       })
+      if (scenario === 'notepad-control') {
+        await verifyNotepadControl({ evaluate: (expression) => evaluate(page, expression), eventually, discovered, runtimePort: runtime.port })
+      }
+      if (scenario === 'agent') {
+        await verifyAgentNotepad({ evaluate: (expression) => evaluate(page, expression), eventually, discovered, notepad, root, page })
+      }
+    }
+
+    if (scenario === 'native-control') {
+      nativeFixture = await launchNativeControlFixture(root, eventually)
+      await verifyNativeControls({ evaluate: (expression) => evaluate(page, expression), eventually, fixture: nativeFixture })
     }
 
     if (scenario !== 'notepad' && !crashRuntime && process.env.OPENPILOT_SMOKE_SCREENSHOT) {
@@ -292,6 +325,11 @@ async function smoke(scenario) {
         const state = await evaluate(page, readDisplayedStatus)
         return state.state === 'failed' && state.error
       }, shutdownMs)
+      if (process.argv.includes('--frontend')) {
+        assert.equal(await evaluate(page, `document.querySelector('[data-testid="ai-core"]')?.dataset.state`), 'FAILED')
+        assert.match(await evaluate(page, `document.querySelector('[data-testid="agent-state"]')?.textContent`), /Runtime/)
+        assert.equal(await evaluate(page, `document.querySelector('[data-testid="desktop-list-submit"]').disabled`), true)
+      }
       await confirmRuntimeGone(runtime)
     }
 
@@ -332,15 +370,29 @@ async function smoke(scenario) {
     } finally {
       for (const reader of readers) reader.close()
       try {
-        await notepad?.close()
-      } finally {
-        await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
+        try { await notepad?.close() } finally { await nativeFixture?.close() }
+      } catch (error) {
+        console.error(`Fixture cleanup incomplete; test files preserved at ${profile}`)
+        throw error
       }
+      assert.equal(dirname(resolve(profile)), resolve(tmpdir()))
+      assert.ok(basename(profile).startsWith('openpilot-smoke-'))
+      await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
     }
   }
 }
 
-if (process.argv.includes('--uia')) {
+if (process.argv.includes('--agent')) {
+  assert.equal(process.platform, 'win32', 'Agent acceptance requires an interactive Windows desktop')
+  await smoke('agent')
+} else if (process.argv.includes('--native-control')) {
+  assert.equal(process.platform, 'win32', 'Control acceptance requires an interactive Windows desktop')
+  await smoke('native-control')
+} else if (process.argv.includes('--control')) {
+  assert.equal(process.platform, 'win32', 'Control acceptance requires an interactive Windows desktop')
+  await smoke('notepad-control')
+  await smoke('native-control')
+} else if (process.argv.includes('--uia')) {
   assert.equal(process.platform, 'win32', 'The Notepad smoke requires an interactive Windows desktop')
   await smoke('notepad')
 } else {
