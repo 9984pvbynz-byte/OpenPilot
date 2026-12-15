@@ -1,0 +1,111 @@
+.task-thread {
+  width: min(100%, 760px);
+  margin-inline: auto;
+  padding-block: clamp(24px, 5vh, 56px) 40px;
+  color: #202020;
+  font-size: 15px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.task-thread p { margin: 0; }
+.task-thread .thread-goal {
+  width: fit-content;
+  max-width: 82%;
+  margin: 0 0 32px auto;
+  padding: 10px 16px;
+  border-radius: 18px;
+  background: #f3f3f3;
+  white-space: pre-wrap;
+}
+
+.task-thread small,
+.thread-authorization small {
+  display: block;
+  color: #737373;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.thread-readback,
+.thread-authorization { margin-block: 14px; }
+.thread-authorization {
+  border-left: 2px solid #dedede;
+  padding-left: 16px;
+  color: #202020;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.thread-authorization p { margin: 4px 0; }
+.thread-readback blockquote,
+.thread-authorization blockquote {
+  margin: 6px 0;
+  padding: 8px 12px;
+  background: #f7f7f7;
+  border-radius: 8px;
+  white-space: pre-wrap;
+  max-height: 35vh;
+  overflow: auto;
+}
+
+.thread-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block: 14px;
+}
+.thread-actions:empty { display: none; }
+.thread-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 7px 12px;
+  background: transparent;
+  color: #555;
+  font-size: 13px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.thread-actions button:hover:not(:disabled) { background: #f3f3f3; color: #202020; }
+.thread-actions .thread-primary { background: #202020; color: #fff; padding-inline: 16px; }
+.thread-actions .thread-primary:hover:not(:disabled) { background: #383838; color: #fff; }
+.thread-actions button:disabled { opacity: .5; cursor: default; }
+.thread-actions .icon { width: 14px; height: 14px; }
+.thread-actions button:focus-visible,
+.task-thread summary:focus-visible,
+.thread-authorization summary:focus-visible { outline: 2px solid #4774b3; outline-offset: 2px; }
+
+.thread-details {
+  margin-top: 22px;
+  color: #525252;
+  font-size: 13px;
+}
+.thread-details summary,
+.thread-authorization summary {
+  width: fit-content;
+  margin-block: 7px;
+  color: #737373;
+  font-size: 13px;
+  cursor: pointer;
+}
+.thread-details summary:hover,
+.thread-authorization summary:hover { color: #202020; }
+.thread-details ol { list-style: none; padding-left: 14px; }
+.thread-details pre,
+.thread-authorization pre {
+  margin: 8px 0;
+  padding: 12px;
+  color: #333;
+  background: #f7f7f7;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  max-height: 36vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

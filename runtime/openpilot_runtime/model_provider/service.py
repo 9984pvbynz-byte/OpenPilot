@@ -8,11 +8,21 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from .contracts import CREDENTIAL_PREFIX, MODEL_ROLES, ChannelConfig, ChannelCreate, ChannelUpdate, ModelProviderError, canonical_id
+from .contracts import (
+    CREDENTIAL_PREFIX, MODEL_ROLES, ChannelConfig, ChannelCreate, ChannelUpdate, ModelProviderError,
+    canonical_id, validated_base_url,
+)
 from .credentials import CredentialManager, validated_secret
 from .registry import ProviderRegistry
 from .router import ModelRouter
 from .storage import ModelStore
+
+
+def _require_trusted_endpoint(base_url: str) -> None:
+    try:
+        validated_base_url(base_url)
+    except ValueError:
+        raise ModelProviderError("INVALID_BASE_URL", "This model endpoint is not trusted on this machine.") from None
 
 
 class ModelProviderService:
@@ -46,6 +56,7 @@ class ModelProviderService:
             data = ChannelCreate.model_validate(source)
         except (ValidationError, ValueError, TypeError):
             raise ModelProviderError("INVALID_CONFIGURATION", "The model channel configuration is invalid.") from None
+        _require_trusted_endpoint(data.base_url)
         self.registry.get(data.provider_id)
         now = datetime.now(UTC)
         channel = ChannelConfig(**data.model_dump(), id=str(uuid4()), created_at=now, updated_at=now)
@@ -58,6 +69,8 @@ class ModelProviderService:
             data = ChannelUpdate.model_validate(source)
         except (ValidationError, ValueError, TypeError):
             raise ModelProviderError("INVALID_CONFIGURATION", "The model channel configuration is invalid.") from None
+        if data.base_url is not None:
+            _require_trusted_endpoint(data.base_url)
         if data.provider_id is not None:
             self.registry.get(data.provider_id)
         return self._store(lambda: self.store.update_channel(channel_id, data.model_dump(exclude_unset=True)))
@@ -83,10 +96,14 @@ class ModelProviderService:
                 "The credential operation failed and its rollback could not be confirmed. Review this channel's credential state before continuing.",
             ) from None
 
-    def set_credential(self, channel_id: str, secret: str) -> None:
+    def set_credential(self, channel_id: str, secret: str, *, expected_endpoint: tuple[str, str] | None = None) -> None:
         validated_secret(secret)
         with self.store.lock:
             channel = self.get_channel(channel_id)
+            _require_trusted_endpoint(channel.base_url)
+            # A channel may have been edited while the user was entering the key.
+            if expected_endpoint is not None and expected_endpoint != (channel.provider_id, channel.base_url):
+                raise ModelProviderError("CREDENTIAL_REBIND_BLOCKED", "The channel endpoint changed during credential input.")
             reference = channel.api_key_reference or CREDENTIAL_PREFIX + str(uuid4())
             original = self._credential_error("READ", lambda: self.credentials.get(reference))
             try:
@@ -156,7 +173,9 @@ class ModelProviderService:
         return self._store(lambda: self.store.assign_route("task_type", task_type, channel_id))
 
     def resolve(self, *, channel_id=None, role=None, task_type=None, required_capabilities=None):
-        return self._store(lambda: self.router.resolve(channel_id=channel_id, role=role, task_type=task_type, required_capabilities=required_capabilities))
+        channel = self._store(lambda: self.router.resolve(channel_id=channel_id, role=role, task_type=task_type, required_capabilities=required_capabilities))
+        _require_trusted_endpoint(channel.base_url)
+        return channel
 
     def close(self) -> None:
         self.store.close()

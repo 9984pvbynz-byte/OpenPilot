@@ -32,7 +32,7 @@ async function boot(): Promise<void> {
     height: 900,
     minWidth: 470,
     minHeight: 580,
-    backgroundColor: '#060916',
+    backgroundColor: '#ffffff',
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -145,6 +145,15 @@ async function boot(): Promise<void> {
   ipcMain.handle(IPC.assignTaskModel, (event, value: unknown) => {
     assertTrustedRenderer(event)
     return supervisor.assignTaskModel(value)
+  })
+  ipcMain.handle(IPC.promptModelCredential, (event, value: unknown) => {
+    assertTrustedRenderer(event)
+    return supervisor.promptModelCredential(value, desktop.getNativeWindowHandle())
+  })
+  contents.once('destroyed', () => supervisor.cancelCredentialPrompt())
+  contents.on('render-process-gone', () => supervisor.cancelCredentialPrompt())
+  contents.on('did-start-navigation', ({ isMainFrame }) => {
+    if (isMainFrame) supervisor.cancelCredentialPrompt()
   })
   ipcMain.handle(IPC.setModelCredential, (event, value: unknown) => {
     assertTrustedRenderer(event)

@@ -6,9 +6,10 @@ import { isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { RuntimeSnapshot } from '../shared/runtime-contract'
-import type { ModelMethod } from '../shared/model-contract'
+import type { ModelChannelIdentity, ModelMethod, ModelResult } from '../shared/model-contract'
 import { modelFailure, parseModelRequest } from './model-validation'
 import { sendModelRequest } from './model-transport'
+import { readModelCredential } from './model-credential-prompt'
 import {
   parseDesktopControlOptions, parseDesktopInvokeOptions, parseDesktopSetValueOptions,
   parseInspectDesktopOptions, parseListDesktopOptions
@@ -45,6 +46,7 @@ export interface RuntimeStopResult {
 export class RuntimeSupervisor {
   private readonly lifetime = new AbortController()
   private readonly token = randomBytes(32).toString('hex')
+  private credentialPrompt?: AbortController
   private child?: ChildProcessWithoutNullStreams
   private runtimePid?: number
   private runtimePort?: number
@@ -134,6 +136,41 @@ export class RuntimeSupervisor {
   setModelCredential(_value: unknown) {
     return Promise.resolve(modelFailure(randomUUID(), 'CREDENTIAL_INPUT_REQUIRES_MAIN', '密钥只能通过受控主进程凭证流程设置。'))
   }
+  cancelCredentialPrompt(): void {
+    this.credentialPrompt?.abort()
+  }
+
+  async promptModelCredential(value: unknown, owner: Buffer): Promise<ModelResult<ModelChannelIdentity>> {
+    const requestId = randomUUID()
+    // Apply the existing exact {channel_id} contract; never trust a renderer-supplied URL or key.
+    const options = parseModelRequest('getModelCredentialStatus', value)
+    if (!options) return modelFailure(requestId, 'INVALID_REQUEST', '渠道标识不合法。')
+    if (this.credentialPrompt) return modelFailure(requestId, 'CREDENTIAL_INPUT_BUSY', '已有密钥输入窗口。')
+    this.credentialPrompt = new AbortController()
+    const signal = AbortSignal.any([this.lifetime.signal, this.credentialPrompt.signal])
+    const cancelled = () => modelFailure(requestId, 'CREDENTIAL_INPUT_CANCELLED', '已取消密钥录入。')
+    try {
+      const list = await this.listModelChannels({})
+      if (list.status === 'error') return list
+      if (signal.aborted) return cancelled()
+      const channel = list.data.channels.find(({ id }) => id === options.channel_id)
+      if (!channel) return modelFailure(requestId, 'CHANNEL_NOT_FOUND', '找不到要设置密钥的渠道。')
+      const input = await readModelCredential(this.pythonExecutable(), this.projectDir, owner, channel, signal)
+      if (signal.aborted || input.status === 'cancelled') return cancelled()
+      if (input.status === 'timeout') return modelFailure(requestId, 'CREDENTIAL_INPUT_TIMEOUT', '密钥输入超时，请重新打开。')
+      if (input.status !== 'ok') return modelFailure(requestId, 'CREDENTIAL_INPUT_FAILED', '无法完成 Windows 密钥录入。')
+      // Runtime compares the displayed binding under the same lock that protects the write.
+      return await this.modelRequest('setModelCredential', {
+        channel_id: channel.id, api_key: input.key,
+        expected_base_url: channel.base_url, expected_provider_id: channel.provider_id
+      })
+    } catch {
+      // Never propagate a native, process, or transport exception containing credential material.
+      return modelFailure(requestId, 'CREDENTIAL_INPUT_FAILED', '无法完成 Windows 密钥录入，请检查凭据状态。')
+    } finally {
+      this.credentialPrompt = undefined
+    }
+  }
   deleteModelCredential(value: unknown) { return this.modelRequest('deleteModelCredential', value) }
   getModelCredentialStatus(value: unknown) { return this.modelRequest('getModelCredentialStatus', value) }
 
@@ -179,15 +216,19 @@ export class RuntimeSupervisor {
     return result
   }
 
-  private async launch(): Promise<void> {
-    const runtimeDir = join(this.projectDir, 'runtime')
+  private pythonExecutable(): string {
     const python = process.env.OPENPILOT_PYTHON || join(
-      runtimeDir, '.venv', ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'])
+      this.projectDir, 'runtime', '.venv', ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'])
     )
     if (!isAbsolute(python) || !existsSync(python)) {
       throw new Error('找不到 Python Runtime 环境，请按 README 创建 runtime/.venv。')
     }
+    return python
+  }
 
+  private async launch(): Promise<void> {
+    const runtimeDir = join(this.projectDir, 'runtime')
+    const python = this.pythonExecutable()
     const { signal } = this.lifetime
     const child = spawn(python, ['-u', '-m', 'openpilot_runtime'], {
       cwd: runtimeDir,

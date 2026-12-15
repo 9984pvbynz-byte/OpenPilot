@@ -4,7 +4,6 @@ import {
   type DesktopInspectData, type DesktopListData, type DesktopWindow,
 } from '../shared/desktop-contract';
 import { DesktopControlPanel } from './desktop-control';
-import type { DesktopObservation } from './product-state';
 
 function describeBounds(bounds: DesktopBounds): string {
   return `(${bounds.left}, ${bounds.top}) · ${bounds.width} × ${bounds.height}`;
@@ -34,7 +33,7 @@ function ControlNode({ node, depth = 0, selected, disabled, select }: {
   );
 }
 
-export function DesktopDiscovery({ connected, onObserved }: { connected: boolean; onObserved?: (observation: DesktopObservation) => void }) {
+export function DesktopDiscovery({ connected }: { connected: boolean }) {
   const [title, setTitle] = useState('');
   const [listing, setListing] = useState<DesktopListData | null>(null);
   const [inspection, setInspection] = useState<DesktopInspectData | null>(null);
@@ -68,7 +67,6 @@ export function DesktopDiscovery({ connected, onObserved }: { connected: boolean
       const result = await window.openPilot.listDesktopWindows(filter ? { title: filter } : {});
       if (result.status === 'ok') {
         setListing(result.data);
-        onObserved?.({ kind: 'windows', count: result.data.windows.length, truncated: result.data.truncated, observedAt: Date.now() });
       }
       else setProblem(result.error);
     });
@@ -79,7 +77,6 @@ export function DesktopDiscovery({ connected, onObserved }: { connected: boolean
       const result = await window.openPilot.inspectDesktopWindow({ target: { hwnd, pid } });
       if (result.status === 'ok') {
         setInspection(result.data);
-        onObserved?.({ kind: 'inspection', window: result.data.window, nodeCount: result.data.node_count, truncated: result.data.truncated, observedAt: Date.now() });
       }
       else setProblem(result.error);
     });

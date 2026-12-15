@@ -34,6 +34,19 @@ class FixtureCredentials:
 
 class FixtureAdapter:
     def generate(self, channel, request, api_key=None):
+        if request.output_schema is not None:
+            assert request.output_schema["required"] == ["ok"]
+            assert request.output_schema["additionalProperties"] is False
+            assert not request.tools
+            responses = {
+                "wrong-type": '{"ok":1}', "wrong-value": '{"ok":false}',
+                "extra": '{"ok":true,"private":"withheld"}', "duplicate": '{"ok":false,"ok":true}',
+                "not-an-object": '[["ok",true]]', "not-json": "private text",
+            }
+            return GenerationResult(
+                text=responses.get(channel.model_id, '{"ok": true}'),
+                finish_reason="length" if channel.model_id == "incomplete" else "stop",
+            )
         if channel.model_id == "blocked-fixture":
             Event().wait()
         if channel.model_id == "rate-limited-fixture":

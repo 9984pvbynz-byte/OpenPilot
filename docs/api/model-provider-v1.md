@@ -1,6 +1,6 @@
 # 模型提供方 API v1
 
-本文描述当前源码中的模型渠道、凭据和路由接口。接口定义以 [`model_api.py`](../../runtime/openpilot_runtime/model_api.py) 和 [`model-contract.ts`](../../src/shared/model-contract.ts) 为准；进程边界与存储设计见[模型供应商基础层架构](../architecture/model-providers.md)，产品范围见[产品需求](../product/prd.md)。当前只有 OpenAI Compatible 协议实现，尚未选择或验收真实供应商服务。
+本文描述当前源码中的模型渠道、凭据和路由接口。接口定义以 [`model_api.py`](../../runtime/openpilot_runtime/model_api.py) 和 [`model-contract.ts`](../../src/shared/model-contract.ts) 为准；进程边界与存储设计见[模型供应商基础层架构](../architecture/model-providers.md)，产品范围见[产品需求](../product/prd.md)。当前只有 OpenAI Compatible 协议实现，已验证一个真实渠道的模型列表、文本和 JSON。
 
 ## 传输与调用边界
 
@@ -50,7 +50,7 @@ Main 保留合法错误码与有界的 `retry_after_seconds`。桥接返回没�
 
 ## 14 条接口
 
-下表的路径均位于 `/v1/models/` 下；“参数”列省略 HTTP 必填的 `request_id`，与桥接方法参数一致。`Channel`、`Routing`、`ConnectionTest` 的字段见后文。
+下表的路径均位于 `/v1/models/` 下；“参数”列省略 HTTP 必填的 `request_id`，除凭据写入由 Main 构造外，与桥接方法参数一致。`Channel`、`Routing`、`ConnectionTest` 的字段见后文。
 
 | POST 路径后缀 | `window.openPilot` 方法 | 参数 | 成功 `data` |
 | --- | --- | --- | --- |
@@ -59,13 +59,13 @@ Main 保留合法错误码与有界的 `retry_after_seconds`。桥接返回没�
 | `channels/create` | `createModelChannel` | `ChannelConfig` | `Channel` |
 | `channels/update` | `updateModelChannel` | `{channel_id, changes}` | 更新后的 `Channel` |
 | `channels/delete` | `deleteModelChannel` | `{channel_id}` | `{channel_id}` |
-| `channels/test` | `testModelChannel` | `{channel_id, timeout_ms?}` | `ConnectionTest` |
+| `channels/test` | `testModelChannel` | `{channel_id, timeout_ms?, probe?: "text" \| "json"}` | `ConnectionTest` |
 | `models/list` | `listChannelModels` | `{channel_id, timeout_ms?}` | `{models: [{id, display_name?}]}` |
 | `routing/get` | `getModelRouting` | `{}` | `Routing` |
 | `routing/default` | `setDefaultModel` | `{channel_id: UUID或null}` | 更新后的 `Routing` |
 | `routing/role` | `assignAgentModel` | `{role, channel_id: UUID或null}` | 更新后的 `Routing` |
 | `routing/task` | `assignTaskModel` | `{task_type, channel_id: UUID或null}` | 更新后的 `Routing` |
-| `credentials/set` | `setModelCredential` | `{channel_id, api_key}` | `{channel_id}` |
+| `credentials/set` | `promptModelCredential({channel_id})`（仅 Main 可提交明文） | HTTP：`{channel_id, api_key, expected_provider_id?, expected_base_url?}` | `{channel_id}` |
 | `credentials/delete` | `deleteModelCredential` | `{channel_id}` | `{channel_id}` |
 | `credentials/status` | `getModelCredentialStatus` | `{channel_id}` | `{configured: boolean, storage: "windows-credential-manager"}` |
 
@@ -92,12 +92,14 @@ Main 保留合法错误码与有界的 `retry_after_seconds`。桥接返回没�
 | `provider_id` | 必填 | 上表五种 ID 之一 |
 | `model_id` | 必填 | 1–200 字符；Runtime 去除首尾空白；拒绝控制字符、DEL、NUL 和无效 Unicode |
 | `display_name` | 必填 | 与 `model_id` 相同的文本限制 |
-| `base_url` | 必填 | 最长 2048 字符；HTTPS，或仅 loopback 主机上的 HTTP |
+| `base_url` | 必填 | 最长 2048 字符；HTTPS、回环 HTTP，或 Windows 本机明确授权的单个私网 HTTP 根地址 |
 | `model_capabilities` | 可选 | 五项布尔及 `source: "user"`；可以只提供部分项，省略的布尔为 `false` |
 | `context_window` | 可选 | `null` 或 `1–20000000` 的整数，默认 `null`；属于用户配置值，不是实测窗口 |
 | `enabled` | 可选 | 布尔值，默认 `true` |
 
-`base_url` 禁止用户名、密码、查询、片段、空白和反斜线。HTTP 只允许 `localhost`、loopback IP 等本地回环主机；例如 `http://127.0.0.1:8080/v1`。Runtime 会规范化主机大小写、国际化域名和结尾斜线；不要把凭据放入 URL。
+`base_url` 禁止用户名、密码、查询、片段、空白和反斜线。HTTP 默认只允许 `localhost`、loopback IP 等本地回环主机；例如 `http://127.0.0.1:8080/v1`。Runtime 会规范化主机大小写、国际化域名和结尾斜线；不要把凭据放入 URL。
+
+本机可通过[单地址授权文件](../architecture/model-providers.md)明确放行一个局域网 HTTP 根地址。Renderer 不能写入授权。未获授权的私网地址可在 Main 请求校验时返回 `INVALID_REQUEST`；Runtime 校验授权失败时返回 `422 INVALID_BASE_URL`。撤销后可查看和清理旧渠道，不能继续请求服务或写入凭据。
 
 完整 `Channel` 在配置字段之外还有：
 
@@ -191,7 +193,7 @@ await window.openPilot.setDefaultModel({ channel_id: null })
 调用流程：
 
 1. 创建不含密钥的渠道，保存返回的 `id`。
-2. 凭据写入须使用受控 Runtime/Main 流程；Phase 2.0 Agent 已将 Renderer 的旧 `setModelCredential` 桥接改为明确拒绝（CREDENTIAL_INPUT_REQUIRES_MAIN），不转发密钥。主进程原生输入页面尚未实现。不要将密钥放入聊天、日志、URL、文档或共享配置。
+2. Renderer 仅传 `{channel_id}` 给 `promptModelCredential`，Main 查询已保存的供应商和地址，展示独立 Windows 密码框。录入仅接受 1–2048 个可见 ASCII 字符（不含空格）。旧 `setModelCredential` 调用返回 `CREDENTIAL_INPUT_REQUIRES_MAIN`。Main 提交时附带两个 `expected_*`；Runtime 在写入锁内核对所见端点，不匹配返回 `CREDENTIAL_REBIND_BLOCKED`。兼容旧的受鉴权 Runtime 调用时可同时省略这两个字段，不能只传一个。
 3. 调用 `getModelCredentialStatus` 确认存在；需要实际连通证据时，再明确发起一次 `testModelChannel`。
 4. 修改供应商或地址前，调用 `deleteModelCredential`，确认状态为 `false`，再更新 `provider_id` / `base_url`；随后显式设置新凭据并按需测试。
 
@@ -203,7 +205,7 @@ Windows Credential Manager 与 SQLite 没有跨系统原子事务。可捕获失
 
 `channels/test` 和 `models/list` 的 `timeout_ms` 是 **1000–120000** 的整数，默认 **30000**。两者都使用显式 `channel_id`，不根据角色或默认路由选择渠道。
 
-连接测试要求渠道启用、适配器可用，且渠道声明 `text_generation: true`。Runtime 读取该渠道凭据，发送一次用户消息 `Reply with OK.`，输出上限为 16 token。成功只要求返回非空文本，不要求精确返回 `OK`。成功 `ConnectionTest` 示意：
+文本测试（`probe: "text"` 或省略）要求渠道启用、适配器可用，且渠道声明 `text_generation: true`。Runtime 读取该渠道凭据，发送一次用户消息 `Reply with OK.`，输出上限为 16 token。成功只要求返回非空文本，不要求精确返回 `OK`。成功 `ConnectionTest` 示意：
 
 ```json
 {
@@ -219,7 +221,9 @@ Windows Credential Manager 与 SQLite 没有跨系统原子事务。可捕获失
 }
 ```
 
-`usage` 在上游未提供时可为 `null`；TypeScript 契约还允许省略。测试可能消耗额度。`verified: true` 只证明当时这一次有限文本生成成功，不持久化已验证状态，不升级供应商状态，不验证工具、结构化输出、视觉、流式或完整上下文窗口，也不保证未来请求成功。
+显式指定 `probe` 时，成功结果回传相同的 `probe`，省略时维持旧响应。`probe: "json"` 还要求 `structured_output`，发送固定严格 JSON Schema，最多 64 个输出 token。只有返回唯一字段 `ok` 且值为布尔 `true` 的对象、结束原因缺省或为 `stop` 才通过。数值 `1`、重复键、多余字段或截断均不通过。不能自定义消息、工具或 Schema。
+
+`usage` 在上游未提供时可为 `null`；TypeScript 契约还允许省略。测试可能消耗额度。`verified: true` 只证明本次指定探测通过，不持久化验证状态、不升级供应商状态，也不证明工具调用、任意 Schema、视觉、流式或完整上下文窗口可用。
 
 模型列表使用兼容适配器的 `GET <base_url>/models`，最多接收 2048 个不重复 ID，每个最长 200 字符。当前实现返回 `{id}`；共享契约保留可选 `display_name`。该操作不要求渠道声明文本生成能力，但仍要求渠道启用且适配器可用。列出模型不证明某个模型可以生成，也不证明生成权限、额度或计费正常。
 
@@ -240,6 +244,7 @@ Windows Credential Manager 与 SQLite 没有跨系统原子事务。可捕获失
 | `429` | `PROVIDER_RATE_LIMITED` | 供应商限流；可带安全的等待秒数 |
 | `500` | `MODEL_INTERNAL_ERROR` | API 处理中的未预期错误 |
 | `501` | `PROVIDER_NOT_IMPLEMENTED` | 供应商尚无实现 |
+| `502` | `MODEL_JSON_INVALID` | JSON 探测的字段、值或结束原因不符 |
 | `502` | `PROVIDER_AUTH_FAILED`、`PROVIDER_ACCESS_DENIED` | 供应商拒绝凭据或模型权限；分别对应上游 401 / 403 |
 | `502` | `PROVIDER_REDIRECT_REFUSED`、`PROVIDER_TLS_FAILED`、`PROVIDER_NETWORK_ERROR`、`PROVIDER_HTTP_ERROR` | 供应商传输或状态错误；重定向不会被跟随 |
 | `502` | `PROVIDER_RESPONSE_TOO_LARGE`、`EMPTY_PROVIDER_RESPONSE`、`PROVIDER_REFUSAL`、`SENSITIVE_PROVIDER_RESPONSE` | 响应超限、为空、被拒绝或包含当前密钥而被拦截 |
@@ -254,6 +259,8 @@ Main 还可能在未取得有效 Runtime 响应时生成下列桥接错误，它
 | `error.code` | 含义 |
 | --- | --- |
 | `INVALID_REQUEST` | Main 参数或请求体积校验失败 |
+| `CREDENTIAL_INPUT_REQUIRES_MAIN` | 拒绝旧的 Renderer 明文入口 |
+| `CREDENTIAL_INPUT_BUSY`、`CREDENTIAL_INPUT_CANCELLED`、`CREDENTIAL_INPUT_TIMEOUT`、`CREDENTIAL_INPUT_FAILED` | 已有输入窗口、已取消、等待输入超过 180 秒或原生录入失败 |
 | `RUNTIME_UNAVAILABLE` | 尚未连接或 Runtime 生命周期已经结束 |
 | `INVALID_RUNTIME_RESPONSE` | ID、响应字段、对象身份、状态或体积不符合严格契约 |
 | `TRANSPORT_TIMEOUT` | Main 等待本地 HTTP 到期 |
@@ -273,4 +280,4 @@ Runtime 对测试和列表等待 `timeout_ms + 100ms`，其他操作等待约 `1
 
 公开响应不包含密钥。日志不记录 API Key、Bearer 头或原始供应商错误正文；兼容适配器检查成功结果并拒绝含当前密钥的内容，Main 拒绝未知字段并清洗错误文案。用户输入的密钥在写入路径上会短暂经过调用进程，Runtime 调用供应商时也需要明文；当前不承诺所有语言运行时的字符串副本都可被擦除。
 
-当前没有模型设置界面、完整自主 Agent、Planner 或 Workflow；独立任务/工具/授权基础已在 [Agent 阶段](../development/phase-2.0-agent-core.md)实现，未调用模型。接口测试和本地受控服务通过不等于真实供应商验收；具体检查以[开发日志](../development/development-log.md)为准。本文表格保留受控 Runtime 凭据接口，Renderer 的 setModelCredential 兼容签名现明确拒绝。
+设置界面已接入渠道、凭据、探测与路由。独立任务/工具/授权基础见 [Agent 阶段](../development/phase-2.0-agent-core.md)，尚未调用模型，没有自主 Planner 或 Workflow。模拟回归与单渠道真实验收分开记录；具体结果见[开发日志](../development/development-log.md)。

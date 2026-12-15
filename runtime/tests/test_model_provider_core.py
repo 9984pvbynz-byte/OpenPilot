@@ -1,6 +1,7 @@
 """Provider-neutral configuration/routing tests; memory credentials exist only here."""
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 import sqlite3
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from openpilot_runtime.model_provider import (
     ModelProviderService, ModelStore, ProviderDefinition, ProviderRegistry,
 )
 from openpilot_runtime.model_provider.contracts import CREDENTIAL_PREFIX, credential_reference
+from openpilot_runtime.model_provider.openai_compatible import OpenAICompatibleAdapter
 
 
 class MemoryCredentials:
@@ -132,6 +134,77 @@ def test_unsafe_base_urls_are_rejected_without_persisting(service, url):
 def test_https_and_loopback_http_endpoints_are_supported(service, url):
     channel = service.create_channel(configuration(base_url=url))
     assert channel.base_url == url.rstrip("/")
+
+
+@pytest.fixture
+def local_consent(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    path = tmp_path / "OpenPilot" / "trusted-model-http.txt"
+    path.parent.mkdir()
+    return path
+
+
+@pytest.mark.skipif(os.name != "nt", reason="HTTP LAN consent is Windows-only")
+def test_lan_consent_is_exact_and_revocation_blocks_even_cached_channels(service, local_consent, monkeypatch):
+    url = "http://10.23.45.67:8080/custom/v1"
+    assert_error("INVALID_BASE_URL", lambda: service.create_channel(configuration(base_url=url)))
+    local_consent.write_bytes(b" \t" + url.encode("ascii") + b"\r\n")
+    channel = service.create_channel(configuration(base_url=url + "/"))
+    assert channel.base_url == url
+    assert service.resolve(channel_id=channel.id) == channel
+    for other in (url + "/extra", url[:-1], url.replace("8080", "8081"), url.replace(".67:", ".68:")):
+        assert_error("INVALID_BASE_URL", lambda: service.update_channel(channel.id, {"base_url": other}))
+    service.set_credential(channel.id, uuid4().hex)
+    local_consent.unlink()
+    assert_error("INVALID_BASE_URL", lambda: service.set_credential(channel.id, uuid4().hex))
+    assert_error("INVALID_BASE_URL", lambda: service.resolve(channel_id=channel.id))
+    monkeypatch.setattr("http.client.HTTPConnection", lambda *a, **kw: pytest.fail("No outbound connection expected"))
+    assert_error("INVALID_BASE_URL", lambda: OpenAICompatibleAdapter().list_models(channel))
+    assert service.list_channels()[0].base_url == url
+    service.delete_credential(channel.id)
+    assert not service.credentials.values
+    service.delete_channel(channel.id)
+    assert service.list_channels() == []
+
+
+@pytest.mark.parametrize("url", [
+    "http://172.15.255.255:80", "http://172.32.0.1:80", "http://192.169.0.1:80",
+    "http://169.254.1.1:80", "http://100.64.0.1:80", "http://203.0.113.1:80",
+    "http://[fd00::1]:80", "http://[::ffff:a00:1]:80", "http://model.local:80",
+    "http://10.0.0.01:80", "http://10.0.0.1:080", "http://10.0.0.1:0", "http://10.0.0.1:65536",
+    "HTTP://10.0.0.1:80", "http://10.0.0.1:80/v1//", "http://10.0.0.1:80/../v1",
+    "http://10.0.0.1:80/%2Fv1", "http://10.0.0.1:80/v1?key=x",
+])
+def test_consent_cannot_allow_non_lan_or_ambiguous_urls(service, local_consent, url):
+    local_consent.write_bytes(url.encode("ascii"))
+    assert_error("INVALID_CONFIGURATION", lambda: service.create_channel(configuration(base_url=url)))
+    assert service.list_channels() == []
+
+
+def test_missing_or_relative_local_app_data_never_trusts_a_project_file(service, tmp_path, monkeypatch):
+    url = "http://10.0.0.1:8080"
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "OpenPilot").mkdir()
+    (tmp_path / "OpenPilot" / "trusted-model-http.txt").write_bytes(url.encode("ascii"))
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    assert_error("INVALID_BASE_URL", lambda: service.create_channel(configuration(base_url=url)))
+    monkeypatch.setenv("LOCALAPPDATA", ".")
+    assert_error("INVALID_BASE_URL", lambda: service.create_channel(configuration(base_url=url)))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="HTTP LAN consent is Windows-only")
+def test_malformed_or_unreadable_lan_consent_fails_closed(service, local_consent):
+    url = "http://172.31.255.254:65535"
+    encoded = url.encode("ascii")
+    for content in (b"", encoded + b"/", encoded + b"\n" + encoded, encoded + b"\xff", encoded.ljust(2049)):
+        local_consent.write_bytes(content)
+        assert_error("INVALID_BASE_URL", lambda: service.create_channel(configuration(base_url=url)))
+    local_consent.unlink()
+    local_consent.mkdir()
+    assert_error("INVALID_BASE_URL", lambda: service.create_channel(configuration(base_url=url)))
+    local_consent.rmdir()
+    local_consent.write_bytes(encoded.ljust(2048))
+    assert service.create_channel(configuration(base_url=url)).base_url == url
 
 
 def test_configuration_persistence_keeps_timestamps_and_safe_references_only(tmp_path):

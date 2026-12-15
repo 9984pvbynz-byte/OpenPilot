@@ -100,7 +100,7 @@ export function DesktopControlPanel({ node, inspection, connected, onBusyChange 
   const canPrepare = canOperate && !agent.busy && task && ['CREATED', 'PLANNING', 'VERIFYING'].includes(task.status) && !task.recovery_required && !agent.detail?.steps.some((step) => ['PREPARED', 'EXECUTING', 'UNKNOWN'].includes(step.status));
   return <section className="control-panel" aria-labelledby="control-heading" aria-busy={busy}>
     <h3 id="control-heading">选中控件：{node.control_type} {node.name || '（无名称）'}</h3>
-    <p>{task ? `当前任务：${task.goal} · ${TASK_LABELS[task.status]}` : '先在首页创建或在任务工作台选择真实任务，才能准备操作。只读能力检测仍可使用。'}</p>
+    <p>{task ? `当前任务：${task.goal} · ${TASK_LABELS[task.status]}` : '请先新建任务，或从侧栏选择一个任务。未选任务时只能查看控件。'}</p>
     <small>Runtime ID：{JSON.stringify(node.runtime_id)}</small>
     <button type="button" data-testid="control-capabilities" disabled={!connected || busy} onClick={refreshCapabilities}>
       {capabilities || needsRefresh ? '重新检测并读取当前状态' : '检测控件能力'}

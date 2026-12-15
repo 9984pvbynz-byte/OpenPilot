@@ -1,34 +1,59 @@
-import type { RuntimeSnapshot } from '../shared/runtime-contract';
+import type { AgentAuthorization, AgentStep, AgentTask, AgentToolId } from '../shared/agent-contract';
 import type { DesktopVerificationStatus } from '../shared/desktop-contract';
 import { Icon } from './icons';
-import { RUNTIME_LABELS, TASK_PHASES, TASK_LABELS, VERIFICATION_LABELS, type DesktopObservation } from './product-state';
+import { TASK_LABELS, VERIFICATION_LABELS } from './product-state';
 import { useAgentSession } from './agent-session';
+
 export function VerificationBadge({ status }: { status: DesktopVerificationStatus }) {
   return <span className="verification-badge" data-status={status}>{status} · {VERIFICATION_LABELS[status]}</span>;
 }
-export function TaskControls() {
-  const agent = useAgentSession();
-  const task = agent.detail?.task;
-  const terminal = !agent.connected || !task || ['COMPLETED', 'FAILED', 'CANCELLED'].includes(task.status);
-  return <div className="task-controls"><p>{task?.active_execution_id || task?.active_verification_id ? '控制请求阻止后续步骤；正在进行的原生调用仍可能继续。' : '任务控制由后端校验。结果不确定时先重新读取验证。'}</p><div>
-    <button data-testid="task-pause" disabled={terminal || task?.status === 'PAUSED' || task?.status === 'UNKNOWN' || task?.pause_requested} onClick={() => { if (task) void agent.run('pauseAgentTask', { task_id: task.task_id, command_id: crypto.randomUUID() }); }}><Icon name="pause" />暂停</button>
-    <button data-testid="task-resume" disabled={!agent.connected || !task || task.status !== 'PAUSED' || task.recovery_required || agent.busy} onClick={() => { if (task) void agent.run('resumeAgentTask', { task_id: task.task_id, command_id: crypto.randomUUID() }); }}><Icon name="arrow" />继续</button>
-    <button data-testid="task-cancel" disabled={terminal || task?.cancel_requested} onClick={() => { if (task) void agent.run('cancelAgentTask', { task_id: task.task_id, command_id: crypto.randomUUID() }); }}><Icon name="stop" />取消</button>
-  </div></div>;
+
+export const TOOL_NAMES: Record<AgentToolId, string> = {
+  'desktop.windows.list': '查看窗口',
+  'desktop.inspect': '查看窗口控件',
+  'desktop.control.capabilities': '读取控件状态',
+  'desktop.control.set-value': '替换控件内容',
+  'desktop.control.invoke': '触发控件操作',
+};
+
+export function taskMessage(task: AgentTask, step?: AgentStep, authorization?: AgentAuthorization): string {
+  if (task.status === 'UNKNOWN' || task.recovery_required) {
+    if (task.active_execution_id) return '操作可能仍在进行，请稍后核查结果。';
+    if (!step?.execution_id || !step.verification) return '缺少可核查的执行记录或验证条件，请先查看桌面。';
+    return '暂时无法确认结果。重新核查只会读取当前状态，不会重复操作。';
+  }
+  if (task.status === 'PAUSED') return '任务已暂停。';
+  if (task.status === 'CANCELLED') return '任务已取消。';
+  if (task.status === 'FAILED') return task.result?.verification_status === 'FAILED'
+    ? '实际结果与预期不一致。' : '这一步没有成功，请查看任务详情。';
+  if (task.status === 'COMPLETED') return '已重新读取控件，结果与预期一致。';
+  if (task.active_verification_id) return '正在核对结果…';
+  if (task.status === 'VERIFYING') return step?.verification
+    ? '操作已执行，请重新读取控件，核对结果。'
+    : '这一步已执行，尚未指定验证条件。可以继续添加步骤。';
+  if (step?.status === 'PREPARED') {
+    if (authorization?.status === 'GRANTED') return '已授权，等待执行：' + TOOL_NAMES[step.tool_id] + '。';
+    if (authorization?.status === 'DENIED') return '你已拒绝这次操作，未执行。';
+    if (authorization?.status === 'EXPIRED') return '这次授权已过期，未执行。';
+    return '请确认这次操作。';
+  }
+  if (task.status === 'CREATED' || task.status === 'PLANNING') return '任务已创建。请选择要操作的窗口和控件。';
+  return TASK_LABELS[task.status];
 }
-export function TaskStatusPanel({ snapshot, observation, openDesktop }: { snapshot: RuntimeSnapshot; observation: DesktopObservation | null; openDesktop: () => void }) {
-  const connected = snapshot.status === 'connected';
+
+export function TaskControls({ task }: { task: AgentTask }) {
   const agent = useAgentSession();
-  const task = agent.detail?.task;
-  const active = task?.status;
-  const groups = [['UNDERSTANDING'], ['ANALYZING'], ['PLANNING', 'AWAITING_CONFIRMATION'], ['EXECUTING'], ['VERIFYING', 'COMPLETED']];
-  return <aside className="glass status-panel" aria-labelledby="agent-status-title">
-    <div className="panel-heading"><h2 id="agent-status-title">桌面状态，清晰可见</h2><span className="waveform" aria-hidden="true">⌁</span></div>
-    <div className="agent-availability"><span className={`signal ${connected ? 'online' : ''}`} /><div><strong data-testid="agent-state" data-task-status={task?.status}>{task ? TASK_LABELS[task.status] : connected ? '桌面连接就绪' : `Runtime ${RUNTIME_LABELS[snapshot.status]}`}</strong><small>{task?.recovery_required ? '重启恢复检查 · 不会重放操作' : task ? '真实任务状态 · 手动步骤执行' : '请选择或创建任务 · 自主规划尚未接入'}</small></div></div>
-    <ol className="status-phases">{TASK_PHASES.map((phase, index) => <li key={phase} aria-current={active && groups[index].includes(active) ? 'step' : undefined}><span>{index + 1}</span><div>{phase}</div><small>{active && groups[index].includes(active) ? '当前' : index < 2 ? '自主能力待接入' : '未处于此阶段'}</small></li>)}</ol>
-    <div className="observed-context"><div className="section-kicker"><Icon name="desktop" />最近桌面观察<span>{observation ? connected ? '快照' : '历史快照 · 已断连' : '未读取'}</span></div>
-      {observation ? <><strong data-testid="observed-context">{observation.kind === 'windows' ? `${observation.count} 个匹配窗口` : observation.window.title || '无标题窗口'}</strong><p>{observation.kind === 'inspection' ? `${observation.nodeCount} 个控件 · PID ${observation.window.pid}` : '来自真实窗口枚举'}{observation.truncated ? ' · 已截断' : ''}</p><time dateTime={new Date(observation.observedAt).toISOString()}>读取于 {new Date(observation.observedAt).toLocaleTimeString('zh-CN', { hour12: false })}</time></> : <><div className="desktop-outline"><Icon name="desktop" /><span>按需感知，真实反馈</span></div><p>读取窗口后，展示实际环境摘要。截图能力尚未接入。</p></>}
-      <button className="text-button" onClick={openDesktop}>查看桌面环境 <Icon name="arrow" /></button>
-    </div><TaskControls />
-  </aside>;
+  if (['COMPLETED', 'FAILED', 'CANCELLED'].includes(task.status)) return null;
+  const command = () => ({ task_id: task.task_id, command_id: crypto.randomUUID() });
+  return <>
+    {task.status === 'PAUSED' && !task.recovery_required &&
+      <button className="thread-primary" data-testid="task-resume"
+        disabled={!agent.connected || agent.busy || !!task.active_verification_id || !!task.active_execution_id}
+        onClick={() => void agent.run('resumeAgentTask', command())}>继续任务</button>}
+    {task.status !== 'PAUSED' && task.status !== 'UNKNOWN' && !task.recovery_required &&
+      <button data-testid="task-pause" disabled={!agent.connected || task.pause_requested}
+        onClick={() => void agent.run('pauseAgentTask', command())}><Icon name="pause" />暂停</button>}
+    <button data-testid="task-cancel" disabled={!agent.connected || task.cancel_requested}
+      onClick={() => void agent.run('cancelAgentTask', command())}>取消任务</button>
+  </>;
 }

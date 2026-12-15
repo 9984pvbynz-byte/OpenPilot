@@ -2,7 +2,7 @@ import type {
   DesktopActionData, DesktopCapabilitiesData, DesktopControlOptions, DesktopInspectData, DesktopInspectOptions,
   DesktopInvokeOptions, DesktopListData, DesktopListOptions, DesktopResult, DesktopSetValueOptions
 } from './desktop-contract'
-import type { ModelBridge } from './model-contract'
+import type { ModelBridge, ModelChannelIdentity, ModelResult } from './model-contract'
 import type { AgentBridge } from './agent-contract'
 
 export const PROTOCOL_VERSION = 1
@@ -41,12 +41,14 @@ export const IPC = {
   setDefaultModel: 'openpilot:model-routing-default',
   assignAgentModel: 'openpilot:model-routing-role',
   assignTaskModel: 'openpilot:model-routing-task',
+  promptModelCredential: 'openpilot:model-credentials-prompt',
   setModelCredential: 'openpilot:model-credentials-set',
   deleteModelCredential: 'openpilot:model-credentials-delete',
   getModelCredentialStatus: 'openpilot:model-credentials-status'
 } as const
 
 export interface OpenPilotBridge extends ModelBridge, AgentBridge {
+  promptModelCredential(options: ModelChannelIdentity): Promise<ModelResult<ModelChannelIdentity>>
   getRuntimeSnapshot(): Promise<RuntimeSnapshot>
   onRuntimeSnapshot(callback: (snapshot: RuntimeSnapshot) => void): () => void
   listDesktopWindows(options?: DesktopListOptions): Promise<DesktopResult<DesktopListData>>

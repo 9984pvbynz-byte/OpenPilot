@@ -147,6 +147,70 @@ def test_unavailable_and_failed_models_return_explicit_sanitized_errors(runtime,
     assert post(runtime, "channels/delete", channel_id=channel["id"])[0] == 200
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="HTTP LAN consent is Windows-only")
+def test_lan_endpoint_revocation_blocks_model_probes_without_blocking_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    consent = tmp_path / "OpenPilot" / "trusted-model-http.txt"
+    consent.parent.mkdir()
+    url = "http://192.168.42.10:8000/v1"
+    with model_runtime() as live:
+        consent.write_bytes(url.encode("ascii"))
+        channel = create(live, base_url=url + "/")
+        assert channel["base_url"] == url
+        fields = {"channel_id": channel["id"]}
+        assert post(live, "credentials/set", **fields, api_key=uuid4().hex)[0] == 200
+        assert post(live, "channels/test", **fields)[0] == 200
+        consent.unlink()
+        for action, extra in (("channels/test", {}), ("models/list", {}), ("credentials/set", {"api_key": uuid4().hex})):
+            status, body = post(live, action, **fields, **extra)
+            assert (status, body["error"]["code"]) == (422, "INVALID_BASE_URL")
+        assert post(live, "channels/list")[1]["data"]["channels"][0]["id"] == channel["id"]
+        assert post(live, "credentials/delete", **fields)[0] == 200
+        assert post(live, "channels/delete", **fields)[0] == 200
+
+
+def test_native_prompt_binding_is_checked_before_credential_write(runtime):
+    channel = create(runtime)
+    identifier = channel["id"]
+    binding = {"expected_provider_id": channel["provider_id"], "expected_base_url": channel["base_url"]}
+    fields = {"channel_id": identifier, "api_key": "fixture-sensitive-key"}
+    assert post(runtime, "credentials/set", **fields, expected_provider_id=channel["provider_id"])[0] == 422
+    assert post(runtime, "channels/update", channel_id=identifier, changes={"base_url": "https://other.example/v1"})[0] == 200
+    status, body = post(runtime, "credentials/set", **fields, **binding)
+    assert status == 409 and body["error"]["code"] == "CREDENTIAL_REBIND_BLOCKED"
+    assert post(runtime, "credentials/status", channel_id=identifier)[1]["data"]["configured"] is False
+    binding["expected_base_url"] = "https://other.example/v1"
+    assert post(runtime, "credentials/set", **fields, **binding)[0] == 200
+    assert post(runtime, "credentials/status", channel_id=identifier)[1]["data"]["configured"] is True
+    assert post(runtime, "credentials/delete", channel_id=identifier)[0] == 200
+    assert post(runtime, "channels/delete", channel_id=identifier)[0] == 200
+
+
+def test_fixed_probes_are_distinct_and_do_not_change_user_declarations(runtime):
+    channel = create(runtime)
+    fields = {"channel_id": channel["id"]}
+    assert post(runtime, "channels/test", **fields, probe="text")[1]["data"]["probe"] == "text"
+    assert post(runtime, "channels/test", **fields, probe="json")[1]["error"]["code"] == "MODEL_CAPABILITY_UNAVAILABLE"
+    assert post(runtime, "channels/test", **fields, probe="custom")[0] == 422
+    assert post(runtime, "channels/test", **fields, probe="text", messages=[])[0] == 422
+    assert post(runtime, "models/list", **fields, probe="json")[0] == 422
+    capabilities = {"text_generation": True, "structured_output": True}
+    assert post(runtime, "channels/update", **fields, changes={"model_capabilities": capabilities})[0] == 200
+    status, body = post(runtime, "channels/test", **fields, probe="json")
+    assert status == 200 and body["data"]["verified"] is True and body["data"]["probe"] == "json"
+    assert "text" not in body["data"] and "output_schema" not in body["data"]
+    assert post(runtime, "channels/delete", **fields)[0] == 200
+
+
+@pytest.mark.parametrize("case", ["wrong-type", "wrong-value", "extra", "duplicate", "not-an-object", "not-json", "incomplete"])
+def test_json_probe_requires_the_exact_result_and_withholds_provider_content(runtime, case):
+    channel = create(runtime, model_id=case, model_capabilities={"text_generation": True, "structured_output": True})
+    status, body = post(runtime, "channels/test", channel_id=channel["id"], probe="json")
+    assert status == 502 and body["error"]["code"] == "MODEL_JSON_INVALID"
+    assert body["data"] is None and "private" not in json.dumps(body)
+    assert post(runtime, "channels/delete", channel_id=channel["id"])[0] == 200
+
+
 def test_missing_native_credential_does_not_silently_send_anonymous_request(runtime):
     channel = create(runtime)
     identifier = channel["id"]

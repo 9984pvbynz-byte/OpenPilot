@@ -6,84 +6,149 @@ export async function verifyFrontend({ page, evaluate, eventually, root }) {
   const output = join(root, 'out', 'frontend-preview')
   await mkdir(output, { recursive: true })
   const read = (expression) => evaluate(page, expression)
-  const click = (selector) => read(`document.querySelector(${JSON.stringify(selector)}).click()`)
-  const visible = (selector) => read(`!!document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`)
+  const wait = (description, expression) => eventually(description, () => read(expression), 15_000)
+  const node = (id) => `document.querySelector('[data-testid="${id}"]')`
+  const visible = (element) => `!!${element}?.getClientRects().length`
+  const click = async (id) => {
+    await wait(`${id} available`, `${visible(node(id))} && !${node(id)}.disabled`)
+    await read(`${node(id)}.click()`)
+  }
+  const press = async (key, windowsVirtualKeyCode, shift = false) => {
+    const event = { key, code: key, windowsVirtualKeyCode, modifiers: shift ? 8 : 0 }
+    await page.send('Input.dispatchKeyEvent', { ...event, type: key === 'Enter' ? 'keyDown' : 'rawKeyDown', text: key === 'Enter' ? '\r' : '' })
+    await page.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' })
+  }
+  const type = (text) => page.send('Input.insertText', { text })
   const capture = async (name) => {
-    await read('new Promise(resolve => setTimeout(resolve, 400))')
+    await read('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
     const { data } = await page.send('Page.captureScreenshot', { format: 'png' })
     await writeFile(join(output, `${name}.png`), Buffer.from(data, 'base64'))
   }
-  assert.equal(await visible('#home-title'), true)
-  assert.equal(await read(`document.querySelector('.composer button').disabled`), true)
-  assert.equal(await read(`document.querySelector('[data-testid="ai-core"]').dataset.state`), 'IDLE')
-  assert.match(await read(`document.querySelector('[data-testid="agent-state"]').parentElement.textContent`), /请选择或创建任务/)
-  assert.equal(await read(`document.querySelectorAll('.recent-goals li').length`), 0)
-  await capture('home')
-  const frames = await read(`new Promise(resolve => { const gaps=[]; let last, done=false; const deadline=setTimeout(() => {done=true;resolve(null)},1500); function frame(t) { if(done)return; if(last) gaps.push(t-last);last=t; if(gaps.length<60) requestAnimationFrame(frame);else {done=true;clearTimeout(deadline);resolve({max:Math.max(...gaps),average:gaps.reduce((a,b)=>a+b)/gaps.length})} } requestAnimationFrame(frame); })`)
-  console.info(frames ? `INFO Idle animation frame interval: average ${frames.average.toFixed(1)}ms; maximum ${frames.max.toFixed(1)}ms (one 60-frame local sample)` : 'INFO Frame sampling unavailable within 1.5s; background-window throttling is not treated as a product performance measurement')
-  await click('.suggestions button')
-  const goal = await read(`document.querySelector('#goal-input').value`)
-  assert.ok(goal.length > 0)
-  await click('.composer button')
-  await eventually('persistent task visible', async () => await read(`Boolean(document.querySelector('[data-testid="task-identity"]')?.dataset.taskId)`), 15000)
-  assert.equal(await read(`document.querySelector('[data-testid="saved-goal"]').textContent`), goal)
-  assert.equal(await visible('[data-testid="mock-result"]'), false)
-  const taskId = await read(`document.querySelector('[data-testid="task-identity"]').dataset.taskId`)
-  const task = await read(`window.openPilot.getAgentTask({task_id:${JSON.stringify(taskId)}})`)
-  assert.equal(task.status, 'ok')
-  assert.equal(task.data.task.goal, goal)
-  assert.equal(task.data.task.status, 'CREATED')
-  assert.equal(await read(`document.querySelector('[data-testid="task-pause"]').disabled`), false)
-  assert.equal(await read(`document.querySelector('[data-testid="task-resume"]').disabled`), true)
-  assert.equal(await read(`document.querySelector('[data-testid="ai-core"]').dataset.state`), 'IDLE')
-  await capture('workbench')
-  await click('[data-testid="task-pause"]')
-  await eventually('real Task PAUSED reaches the Core', () => read(`document.querySelector('[data-testid="task-identity"]')?.dataset.status === 'PAUSED' && document.querySelector('[data-testid="ai-core"]')?.dataset.state === 'PAUSED'`), 15000)
-  await click('[data-testid="task-resume"]')
-  await eventually('real Task resumes manual planning', () => read(`document.querySelector('[data-testid="task-identity"]')?.dataset.status === 'PLANNING'`), 15000)
-  await click('[data-testid="task-cancel"]')
-  await eventually('real Task cancellation reaches UI through persisted events', () => read(`document.querySelector('[data-testid="task-identity"]')?.dataset.status === 'CANCELLED' && Boolean(document.querySelector('[data-testid="task-event"][data-event-type="task.cancelled"]'))`), 15000)
-  await click('[data-testid="nav-home"]')
-  assert.equal(await read(`document.querySelector('#goal-input').value`), goal)
-  assert.equal(await read(`document.querySelectorAll('.recent-goals li').length`), 1)
-  await capture('home-with-goal')
-  await click('[data-testid="nav-settings"]')
-  await click('.design-preview summary')
-  for (const state of ['IDLE', 'THINKING', 'PLANNING', 'EXECUTING', 'VERIFYING', 'COMPLETED', 'FAILED', 'PAUSED']) {
-    await read(`(() => { const select = document.querySelector('#mock-stage'); select.value = '${state}'; select.dispatchEvent(new Event('change', { bubbles: true })); })()`)
-    await eventually(`isolated Mock ${state}`, async () => await read(`document.querySelector('[data-testid="mock-core"]')?.dataset.state === '${state}' && document.querySelector('[data-testid="mock-result"]')?.textContent.includes('不是真实任务结果')`), 3000)
-  }
-  assert.equal(await read(`getComputedStyle(document.querySelector('[data-testid="mock-core"] .core-halo')).animationName`), 'none')
-  await capture('core-paused-mock')
-  await click('.toggle input')
-  assert.equal(await read(`document.querySelector('.app-shell').dataset.reducedMotion`), 'true')
-  await click('[data-testid="nav-home"]')
-  assert.equal(await read(`getComputedStyle(document.querySelector('.core-halo')).animationName`), 'none')
-  assert.equal(await read(`document.querySelector('[data-testid="ai-core"]').dataset.state`), 'IDLE')
-  await click('[data-testid="nav-desktop"]')
-  await click('[data-testid="desktop-list-submit"]')
-  await eventually('real window listing', async () => await read(`!!document.querySelector('.desktop-result, [data-testid="desktop-error"]') || document.querySelector('.desktop-discovery')?.textContent.includes('未找到匹配')`), 15000)
-  assert.equal(await visible('[data-testid="desktop-error"]'), false)
-  const count = await read(`document.querySelectorAll('[data-testid="desktop-window-option"]').length`)
-  assert.ok(count > 0)
-  await capture('desktop')
-  await click('[data-testid="nav-home"]')
-  assert.equal(await read(`document.querySelector('[data-testid="observed-context"]').textContent`), `${count} 个匹配窗口`)
-  await capture('home-observed')
-  await click('[data-testid="nav-task"]')
-  assert.equal(await read(`document.querySelector('[data-testid="saved-goal"]').textContent`), goal)
-  await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
-  assert.equal(await read(`getComputedStyle(document.querySelector('.core-halo')).animationName`), 'none')
-  for (const width of [470, 1000, 1536]) {
-    await page.send('Emulation.setDeviceMetricsOverride', { width, height: width === 1536 ? 1024 : 900, deviceScaleFactor: 1, mobile: false })
-    for (const tab of ['home', 'task', 'desktop', 'automation', 'settings']) {
-      await click(`[data-testid="nav-${tab}"]`)
-      assert.equal(await read(`document.documentElement.scrollWidth <= innerWidth`), true, `${tab}: no horizontal overflow at ${width}px`)
+
+  const input = "document.querySelector('#goal-input')"
+  const history = node('history-task')
+  const task = node('task-identity')
+  const details = node('task-details')
+  const sidebar = "document.querySelector('.sidebar')"
+  const search = "document.querySelector('#task-search')"
+  const taskState = async (status, event) => {
+    await wait(`${status} with ${event}`, `${task}?.dataset.status === '${status}' &&
+      !!document.querySelector('[data-testid="task-event"][data-event-type="${event}"]')`)
+    for (const [name, expected] of Object.entries({
+      pause: status === 'CREATED' || status === 'PLANNING',
+      resume: status === 'PAUSED', cancel: status !== 'CANCELLED',
+    })) {
+      assert.equal(await read(visible(node('task-' + name))), expected, `${name} visibility in ${status}`)
     }
-    await click('[data-testid="nav-home"]')
-    await read('scrollTo(0,0)')
+  }
+
+  await page.send('Emulation.setFocusEmulationEnabled', { enabled: true })
+  await wait('home ready', visible("document.querySelector('#home-title')"))
+  assert.equal(await read(`${node('task-create')}.disabled`), true)
+  assert.equal(await read(`!${history}`), true, 'Fresh isolated profile has no previous tasks')
+  await capture('home')
+
+  await read(`${input}.focus()`)
+  await type('  ')
+  assert.equal(await read(`${node('task-create')}.disabled`), true, 'Whitespace is not a goal')
+  await read(`${input}.select()`)
+  const goal = '在记事本中整理会议记录，\n列出本周待办事项。'
+  const [first, second] = goal.split('\n')
+  await type(first)
+  await press('Enter', 13, true)
+  await type(second)
+  assert.equal(await read(`${input}.value`), goal, 'Shift+Enter inserts a newline')
+  await press('Tab', 9)
+  await wait('keyboard focus on create', `${node('task-create')}.matches(':focus-visible')`)
+  await press('Tab', 9, true)
+  await wait('keyboard focus back on goal', `${input}.matches(':focus-visible')`)
+  await press('Enter', 13)
+  await taskState('CREATED', 'task.created')
+  const id = await read(`${task}.dataset.taskId`)
+  const stored = await read(`window.openPilot.getAgentTask({task_id:${JSON.stringify(id)}})`)
+  assert.equal(stored.status, 'ok')
+  assert.equal(stored.data.task.goal, goal)
+  assert.equal(stored.data.task.status, 'CREATED')
+  assert.equal(await read(`${node('saved-goal')}.textContent`), goal)
+  assert.equal(await read(`${history}.getAttribute('aria-current')`), 'page')
+  assert.equal(await read(`${details}.open`), false, 'Task details start collapsed')
+  await capture('workbench')
+  await click('task-pause')
+  await taskState('PAUSED', 'task.paused')
+  await click('task-resume')
+  await taskState('PLANNING', 'task.resumed')
+  await click('task-cancel')
+  await taskState('CANCELLED', 'task.cancelled')
+  await read(`${details}.querySelector('summary').click()`)
+  await click('task-event-count')
+  assert.equal(await read(visible(node('task-event'))), true, 'Task events can be expanded')
+
+  await click('nav-home')
+  await wait('new task clears submitted goal', `${input}?.value === ''`)
+  const draft = '根据今天的会议记录，帮我起草一份周报。'
+  await read(`${input}.focus()`)
+  await type(draft)
+  await capture('home-with-goal')
+  await click('search-open')
+  await wait('history search focused', `${search}?.matches(':focus')`)
+  await type('不存在的任务')
+  await wait('unmatched history filtered', `!${visible(history)}`)
+  await read(`${search}.select()`)
+  await type('记事本')
+  await wait('matching history visible', visible(history))
+  await press('Escape', 27)
+  await wait('Escape closes search', `!${visible(search)}`)
+  await click('history-task')
+  await wait('reopen same saved task', `${task}?.dataset.taskId === '${id}' && ${task}.dataset.status === 'CANCELLED'`)
+  await click('nav-home')
+  await wait('unsent draft preserved', `${input}?.value === ${JSON.stringify(draft)}`)
+  await read(`${input}.select()`)
+  await press('Backspace', 8)
+  await wait('draft cleared', `${input}.value === ''`)
+
+  for (const width of [470, 1000, 1536]) {
+    await page.send('Emulation.setDeviceMetricsOverride', {
+      width, height: width === 1536 ? 1024 : 900, deviceScaleFactor: 1, mobile: false,
+    })
+    const narrow = width === 470
+    const settled = `innerWidth === ${width} && ${sidebar}.hidden === ${narrow}`
+    await wait(`default sidebar state at ${width}px`, settled)
     await capture(`home-${width}`)
+    if (narrow) {
+      await click('sidebar-open')
+      await wait('drawer and task visible', visible(history))
+      const point = await read(`(() => {
+        const box = ${history}.getBoundingClientRect()
+        return { x: box.left + box.width / 2, y: box.top + box.height / 2 }
+      })()`)
+      await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
+      await wait('history hovered inside narrow drawer', `${history}.matches(':hover')`)
+      assert.equal(await read(`${sidebar}.getBoundingClientRect().right <= innerWidth && ${sidebar}.scrollWidth <= ${sidebar}.clientWidth`), true)
+      await capture('drawer-470')
+      await click('sidebar-close')
+      await wait('drawer dismissed', settled)
+    }
+
+    for (const [target, content] of [
+      ['history-task', task], ['nav-desktop', node('desktop-list-submit')],
+      ['nav-settings', node('model-settings')], ['nav-home', input],
+    ]) {
+      if (narrow) await click('sidebar-open')
+      await click(target)
+      await wait(`${target} visible at ${width}px`, `${settled} && ${visible(content)}`)
+      assert.equal(await read(`[document.documentElement, document.querySelector('#main-content')].every(
+        element => element.scrollWidth <= element.clientWidth + 1
+      )`), true, `${target}: no horizontal overflow at ${width}px`)
+    }
   }
   await page.send('Emulation.clearDeviceMetricsOverride')
-  console.info('PASS Premium frontend: persistent backend Task, real pause/resume/cancel and events/Core, 8 isolated design states, real windows, shared observation, reduced motion, five pages at 470/1000/1536px')
+
+  // No screenshots of desktop window titles: run the real UIA query last.
+  await click('nav-desktop')
+  await click('desktop-list-submit')
+  await wait('real windows listed or desktop error', `${visible(node('desktop-window-option'))} || ${visible(node('desktop-error'))}`)
+  assert.equal(await read(visible(node('desktop-error'))), false)
+  await click('nav-home')
+  await wait('desktop list hidden', `!${visible(node('desktop-window-option'))} && ${visible(input)}`)
+  console.info('PASS Frontend: keyboard creation, persistent task and lifecycle events, drafts and history search, narrow drawer, four pages at 470/1000/1536px, real desktop list')
 }

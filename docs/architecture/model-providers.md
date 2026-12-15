@@ -1,6 +1,6 @@
 # 模型供应商基础层架构
 
-本文对应 2026-12-11 已实现的基础层。它管理渠道配置、凭据、确定性路由和有限协议适配；用户选择的真实服务留待后续配置，当前不宣称真实供应商验收通过。产品范围见[产品需求](../product/prd.md)，实际测试证据见[开发日志](../development/development-log.md)。
+本文对应 2026-12-14 的模型基础层与桌面设置。它管理渠道配置、凭据、确定性路由和有限协议适配；已在 Windows 上验证一个真实兼容渠道，未对其他服务作出兼容承诺。产品范围见[产品需求](../product/prd.md)，实际测试证据见[开发日志](../development/development-log.md)。
 
 ## 进程与模块边界
 
@@ -8,6 +8,7 @@
 flowchart LR
   Renderer[Renderer] --> Preload[固定 Preload 方法]
   Preload --> Main[Electron Main：来源与参数校验]
+  Main <-->|一次性私有管道| Prompt[Windows 原生密码框]
   Main -->|本地 Bearer HTTP| API[Runtime Model API]
   API --> Worker[ModelWorker：最多 4 个活动线程]
   Worker --> Service[ModelProviderService]
@@ -23,6 +24,8 @@ flowchart LR
 
 | 模块 | 职责 |
 | --- | --- |
+| [`model-settings.tsx`](../../src/renderer/model-settings.tsx) | 渠道表单、凭据状态、有限测试和路由选择 |
+| [`model-credential-prompt.ts`](../../src/main/model-credential-prompt.ts)、[`model_credential_prompt.py`](../../runtime/model_credential_prompt.py) | Main 启动固定助手与有时限的原生密码框，密钥不经过 Renderer |
 | [`model-contract.ts`](../../src/shared/model-contract.ts) | TypeScript 请求、响应、五类供应商、能力与四种角色 |
 | [`model-validation.ts`](../../src/main/model-validation.ts) | 严格参数与响应校验，拒绝未知字段及密钥回传，替换不可信错误文本 |
 | [`model-transport.ts`](../../src/main/model-transport.ts) | 固定模型路径、本地直连、请求期限和体积限制 |
@@ -42,7 +45,7 @@ flowchart LR
 
 目前定义 `openai`、`anthropic`、`gemini`、`openai-compatible`、`ollama`。只有 `openai-compatible` 为 `implemented_unverified`，由 Runtime 绑定已有适配器；其余为 `planned`，不会自动改走兼容实现。兼容适配器的实现能力是 `text_generation`、`tool_calling`、`structured_output`，未实现 `vision` 或 `streaming`。
 
-渠道能力另存于 `model_capabilities`。五个布尔默认全为 `false`，`source: user` 表示用户声明。Router 同时检查适配器实现能力与渠道声明；两者都满足才允许相应请求。实现状态、用户声明、本次调用结果三者分别表达，互不替代。
+渠道能力另存于 `model_capabilities`。API 省略时五个布尔默认全为 `false`，新建表单预选文本与 JSON，`source: user` 表示用户声明。Router 同时检查适配器实现能力与渠道声明；两者都满足才允许相应请求。实现状态、用户声明、本次调用结果三者分别表达，互不替代。
 
 兼容适配器提交工具定义，校验并规范化返回的工具调用建议，但不执行工具。指定结构化输出时会发送 `json_schema` 请求格式，并对返回文本检查 JSON 对象解析；当前没有完整的本地 JSON Schema 验证，不能把可解析对象当成所有业务约束均已满足。
 
@@ -50,7 +53,11 @@ flowchart LR
 
 渠道输出字段为 `id`、`provider_id`、`model_id`、`display_name`、`base_url`、`api_key_reference`、`model_capabilities`、`context_window`、`enabled`、`created_at`、`updated_at`。ID 是规范小写 UUID，模型 ID 和显示名称最多 200 字符，上下文窗口可为空或 1–20,000,000。上下文窗口属于配置值，当前不会自动测量模型真实窗口或据此实现完整 token 预算。
 
-地址最长 2048 字符，要求 HTTPS，或 loopback 主机上的 HTTP。禁止 URL 用户名、密码、查询、片段、空白和反斜线；规范化后用于构造固定协议端点。地址不负责携带密钥。
+地址最长 2048 字符，默认要求 HTTPS，或 loopback 主机上的 HTTP。禁止 URL 用户名、密码、查询、片段、空白和反斜线；规范化后用于构造固定协议端点。地址不负责携带密钥。
+
+Windows 允许当前用户单独信任一个局域网 HTTP 根地址。`%LOCALAPPDATA%\OpenPilot\trusted-model-http.txt` 必须是本机普通文件（1–2048 字节），只含一个 ASCII 地址，不含密钥。使用小写 `http://`、规范 RFC 1918 私网 IPv4、显式十进制端口（1–65535，无前导零），路径可为空或由 `/` 分隔的字母、数字、下划线、短横线组成。文件内不带末尾斜线；渠道输入可多一个末尾斜线。不接受通配符、域名或路径前缀匹配。此通道的密钥和请求内容在局域网内明文传输。
+
+Main 在提交地址和绑定凭据时检查；Runtime 在创建、改址、写入凭据、解析渠道及适配器发请求前重新检查。删除文件后禁止后续访问；不追溯取消在途请求。已保存的地址仍可读取，便于解除路由、移除凭据和删除渠道。该授权不会改变 Runtime 的回环监听或会话认证。
 
 Router 依次考虑显式 `channel_id`、角色分配、任务类型分配、默认渠道。角色限于 `main`、`planning`、`execution`、`verification`；任务类型采用 1–64 字符的短标识。角色未配置时继续查找任务类型；无适用任务类型时继承默认。内部省略未设置的角色，HTTP 输出补齐四键并使用 `null`。
 
@@ -63,6 +70,8 @@ SQLite 当前 schema 版本为 `1`，默认路径在 Windows 用户的 `%LOCALAP
 对外引用固定为 `openpilot:model-channel:<UUID>`；内部转换成 `OpenPilot/ModelProvider/<UUID>` 的 Windows Credential Manager target。外部创建或修改渠道不能提供自己的引用。写入接口单独接收密钥，返回渠道 ID；状态接口只返回是否存在及存储类型，不提供读取明文接口。
 
 原生凭据使用 `CRED_TYPE_GENERIC`、`CRED_PERSIST_LOCAL_MACHINE`，blob 编码是 UTF-8，最多 2048 字节。持久化范围是当前 Windows 用户在本机后续登录的凭据集，不是所有用户共享。非 Windows 系统没有文件、数据库或环境变量凭据后备方案；原生存储不可用时明确报错。兼容适配器在发请求时还校验 Bearer token 字符，能保存的 Unicode 凭据不保证能用于该认证协议。
+
+`promptModelCredential` 仅接受渠道 ID。Main 从 Runtime 读取端点后，用固定解释器和脚本打开带所属窗口的原生密码框，最多同时一个，等待上限 180 秒。原生框展示供应商和地址，只接受可见 ASCII（不含空格）；取消、父管道断开或窗口销毁时关闭。密钥经私有管道送回 Main，再经本地鉴权 HTTP 提交给 Runtime，既不进入命令行，也不经 Renderer。写入同时传递原先显示的绑定，服务在持锁期间复核，拒绝将凭据关联到已更改的地址。旧的 Renderer 明文入口仍明确拒绝。
 
 渠道存在凭据引用时，修改 `provider_id` 或 `base_url` 会被拒绝。应先删除凭据，再改变端点，随后单独设置新凭据，避免将旧密钥带到新地址。删除渠道前也检查路由引用，并协调删除其凭据。
 
@@ -80,10 +89,10 @@ Runtime 有界等待模型作业，等待超时不等同于底层工作取消；
 
 原生 DNS 解析及连接建立的某些阶段不能可靠地从线程外强制取消。即使 HTTP 等待已返回超时，相关 daemon 线程也可能仍在解析；不能声称所有原生网络工作均已取消。模型并发限额和 Runtime 的 HTTP 等待、关闭路径保持受控。超时后供应商可能已经接受请求，客户端不得自动补发。
 
-Electron 到 Runtime 的独立传输同样直连本地、拒绝重定向及重试，请求上限 64 KiB、响应上限 1 MiB。连接测试和模型列表按请求期限加 1 秒宽限等待；其他调用使用本地默认期限。返回必须匹配请求 ID 和严格模型；写入凭据成功仅表示设置完成，渠道测试才会发出一次有限文本请求。当前没有把通用 `generate` 暴露给 Renderer。
+Electron 到 Runtime 的独立传输同样直连本地、拒绝重定向及重试，请求上限 64 KiB、响应上限 1 MiB。连接测试和模型列表按请求期限加 1 秒宽限等待；其他调用使用本地默认期限。返回必须匹配请求 ID 和严格模型；写入凭据成功仅表示设置完成，「测试连接」和「验证 JSON」分别发送一次固定的生成请求。前者检查非空文本，后者附带严格 Schema 并核对单字段对象 `{"ok":true}` 和结束原因。界面在配置或凭据变动后清除旧结果，探测不改写能力声明。当前没有把通用 `generate` 暴露给 Renderer。
 
 ## 验收边界与后续
 
-本轮可通过本地受控 HTTP 服务、假适配器及原生 Windows 凭据测试验证协议、失败处理、持久化与隔离。具体已执行项目和数字以开发日志为准，本文不把这些证据替换成真实供应商验收。
+隔离测试覆盖协议、错误处理、权限撤销、持久化与凭据隔离。真实渠道另测模型列表、文本、严格 JSON 和重新启动后的配置读取。结果只适用于该次测试，未验证工具调用、通用 Schema 或上游模型身份。
 
-Agent 阶段已增加独立工具执行器和任务授权链，详见[Agent 交付](../development/phase-2.0-agent-core.md)；它不调用模型，也不依赖厂商 SDK。仍未实现模型设置界面、完整自主 Agent、Planner、Workflow 或视觉/流式协议。真实服务由用户稍后配置。Renderer 的旧 setModelCredential 签名在 Main 返回 CREDENTIAL_INPUT_REQUIRES_MAIN，未来凭据输入需受控主进程流程；受控 Runtime 的 WinCred 接口保留。
+设置页可管理 OpenAI Compatible 渠道、本机密钥、默认渠道、四个角色和已有任务类型的分配。路由只表示选用哪个渠道。[Agent 执行底座](../development/phase-2.0-agent-core.md)不会读取这些配置生成计划；自主 Agent、Planner、Workflow 及视觉/流式协议均未实现。

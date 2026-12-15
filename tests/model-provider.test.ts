@@ -1,6 +1,9 @@
 import { once } from 'node:events'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
 import { modelData, parseModelRequest, parseModelResponse } from '../src/main/model-validation'
 import { sendModelRequest } from '../src/main/model-transport'
@@ -68,6 +71,28 @@ test('every fixed model method admits its documented bounded request and returns
   expect(parseModelRequest('updateModelChannel', { channel_id: channelId, changes: { context_window: null } })).not.toBeNull()
 })
 
+test('the native prompt must supply a complete endpoint binding or none for legacy callers', () => {
+  const bound = { ...inputs.setModelCredential, expected_provider_id: config.provider_id, expected_base_url: config.base_url }
+  expect(parseModelRequest('setModelCredential', bound)).toEqual(bound)
+  expect(parseModelRequest('setModelCredential', { ...bound, expected_provider_id: undefined })).toBeNull()
+  expect(parseModelRequest('setModelCredential', { ...bound, expected_base_url: 'http://example.com' })).toBeNull()
+})
+
+test('only a matching fixed probe can establish JSON verification', () => {
+  const json = { channel_id: channelId, probe: 'json' as const }
+  expect(parseModelRequest('testModelChannel', json)).toEqual(json)
+  expect(parseModelRequest('listChannelModels', json)).toBeNull()
+  expect(parseModelRequest('testModelChannel', { ...json, probe: 'custom' })).toBeNull()
+  expect(parseModelRequest('testModelChannel', { ...json, messages: [] })).toBeNull()
+  const reply = (probe?: string) => parseModelResponse('testModelChannel', {
+    request_id: requestId, status: 'ok', error: null, data: { ...outputs.testModelChannel, probe },
+  }, requestId, 200, json)
+  expect(reply()).toBeNull()
+  expect(reply('text')).toBeNull()
+  expect(reply('custom')).toBeNull()
+  expect(reply('json')).toMatchObject({ status: 'ok', data: { verified: true, probe: 'json' } })
+})
+
 test('provider configuration cannot set secret references or accept API keys and arbitrary fields', () => {
   for (const field of ['api_key', 'api_key_reference', 'authorization', 'id', 'created_at', 'command', 'port']) {
     expect(parseModelRequest('createModelChannel', { ...config, [field]: fixtureSecret })).toBeNull()
@@ -90,6 +115,54 @@ test('model endpoints require HTTPS or loopback HTTP without credentials, querie
     'https://@example.com', 'https:/example.com', 'https:///example.com', 'https://example..com',
     'file:///etc/passwd', 'https://example.com:0', 'javascript:alert(1)']) {
     expect(parseModelRequest('createModelChannel', { ...config, base_url })).toBeNull()
+  }
+})
+
+test('stored private HTTP channels remain readable for cleanup but only with unambiguous RFC1918 URLs', () => {
+  const readable = (base_url: string) => modelData('listModelChannels', { channels: [{ ...channel, base_url }] })
+  for (const url of ['http://10.0.0.1:80', 'http://172.16.0.1:1/v1', 'http://172.31.2.3:65535', 'http://192.168.1.2:1234/my-api/v1']) {
+    expect(readable(url), url).toBe(true)
+  }
+  for (const url of ['http://172.15.1.1:80', 'http://172.32.1.1:80', 'http://192.169.1.2:80', 'http://10.1.2.3',
+    'http://10.1.2.3:0', 'http://10.1.2.3:65536', 'http://10.1.2.3:080', 'http://010.1.2.3:80', 'http://10.1.2.3:80/v1/..',
+    'http://10.1.2.3:80/%76%31', 'http://10.1.2.3:80//v1', 'http://10.1.2.3:80/?q=x', 'http://user@10.1.2.3:80']) {
+    expect(readable(url), url).toBe(false)
+  }
+})
+
+test.runIf(process.platform === 'win32')('one local HTTP exception is checked on each edit and credential binding', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'openpilot-model-trust-'))
+  const dir = join(root, 'OpenPilot')
+  const file = join(dir, 'trusted-model-http.txt')
+  const base_url = 'http://10.22.33.44:8080/my-api/v1'
+  const create = (url: string) => parseModelRequest('createModelChannel', { ...config, base_url: url })
+  const update = () => parseModelRequest('updateModelChannel', { channel_id: channelId, changes: { base_url } })
+  const bind = () => parseModelRequest('setModelCredential', {
+    ...inputs.setModelCredential, expected_provider_id: config.provider_id, expected_base_url: base_url
+  })
+  vi.stubEnv('LOCALAPPDATA', root)
+  try {
+    expect(create(base_url)).toBeNull()
+    await mkdir(dir)
+    await writeFile(file, '\t' + base_url + '\r\n')
+    expect(create(base_url + '/')).not.toBeNull()
+    expect(update()).not.toBeNull()
+    expect(bind()).not.toBeNull()
+    for (const url of [base_url.replace('.44', '.45'), base_url.replace('8080', '8081'), base_url.replace('v1', 'V1'),
+      base_url + '/other', base_url + '?x', base_url + '/../v1', base_url + '//']) {
+      expect(create(url), url).toBeNull()
+    }
+    await rm(file)
+    expect(update()).toBeNull()
+    expect(bind()).toBeNull()
+    expect(parseModelRequest('deleteModelCredential', { channel_id: channelId })).not.toBeNull()
+    for (const content of [base_url + '/', base_url + '\n' + base_url, base_url.padEnd(2049), '\ufeff' + base_url]) {
+      await writeFile(file, content)
+      expect(create(base_url)).toBeNull()
+    }
+  } finally {
+    vi.unstubAllEnvs()
+    await rm(root, { recursive: true, force: true })
   }
 })
 

@@ -1,18 +1,15 @@
 import { useId } from 'react';
-export type IconName = 'home' | 'tasks' | 'desktop' | 'automation' | 'settings' | 'arrow' | 'plus' | 'spark' | 'check' | 'shield' | 'pause' | 'stop' | 'hand' | 'folder' | 'chart' | 'file' | 'chevron';
-const paths: Record<IconName, string> = {
-  home: 'm3 10 9-7 9 7M5 9v12h5v-7h4v7h5V9',
-  tasks: 'M8 5H4v5m12-5h4v5M4 14v5h4m8 0h4v-5M8 12l3 3 5-6',
+const paths = {
+  sidebar: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 4v16',
+  compose: 'M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6M9 15l1-4 8-8a2.12 2.12 0 0 1 3 3l-8 8-4 1Z',
+  search: 'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Zm-2 5.5 5 5',
+  close: 'M6 6l12 12M18 6 6 18',
   desktop: 'M3 4h18v13H3zM8 21h8m-4-4v4',
-  automation: 'M9 4h6v6H9zM3 16h6v6H3zm12 0h6v6h-6zM12 10v3m-6 3v-3h12v3',
-  settings: 'm10 3-1 3-3 1-3 3 2 2-1 4 3 2 3-1 3 1 3-2-1-4 2-2-3-3-3-1-1-3zm2 6a3 3 0 1 0 0 6 3 3 0 0 0 0-6',
+  settings: 'M10 3h4l.6 2.4 2 .9L19 5l2 3.5-1.8 1.8v3.4l1.8 1.8L19 19l-2.4-1.3-2 .9L14 21h-4l-.6-2.4-2-.9L5 19l-2-3.5 1.8-1.8v-3.4L3 8.5 5 5l2.4 1.3 2-.9L10 3ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
   arrow: 'M5 12h14m-6-6 6 6-6 6', plus: 'M12 5v14M5 12h14',
-  spark: 'm12 2 2.5 7.5L22 12l-7.5 2.5L12 22l-2.5-7.5L2 12l7.5-2.5z',
-  check: 'm5 12 4 4L19 6', shield: 'm12 2 9 4v6c0 5-9 10-9 10S3 17 3 12V6zm-5 10 3 3 6-6',
-  pause: 'M8 5v14M16 5v14', stop: 'M5 5h14v14H5z', hand: 'M7 12V7a1.5 1.5 0 0 1 3 0v5-8a1.5 1.5 0 0 1 3 0v8-6a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v7l-3 5H9l-5-7a1.5 1.5 0 0 1 2-2l2 2',
-  folder: 'M3 6h7l2 3h9v11H3z', chart: 'M4 20V9h3v11m4 0V4h3v16m4 0V12h3v8',
-  file: 'M5 3h9l5 5v13H5zm9 0v6h5M8 13h8m-8 4h6', chevron: 'm9 5 7 7-7 7',
+  pause: 'M8 5v14M16 5v14',
 };
+export type IconName = keyof typeof paths;
 export function Icon({ name, className = '' }: { name: IconName; className?: string }) {
   return <svg className={`icon ${className}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
+from pathlib import Path
 import re
+import stat
 from typing import Annotated, Any, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
@@ -18,6 +21,7 @@ CAPABILITY_NAMES = ("text_generation", "tool_calling", "structured_output", "vis
 MODEL_ROLES = ("main", "planning", "execution", "verification")
 TASK_TYPE_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
 CREDENTIAL_PREFIX = "openpilot:model-channel:"
+_LAN_NETWORKS = tuple(ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 Identifier = Annotated[str, StringConstraints(min_length=36, max_length=36)]
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
@@ -62,7 +66,8 @@ def safe_label(value: str) -> str:
     return value
 
 
-def validated_base_url(value: str) -> str:
+def _parse_base_url(value: str) -> tuple[str, bool]:
+    """Validate stored syntax independently of the current machine's permission."""
     try:
         if not isinstance(value, str) or len(value) > 2048 or any(item.isspace() for item in value) or "?" in value or "#" in value or "\\" in value:
             raise ValueError()
@@ -78,16 +83,59 @@ def validated_base_url(value: str) -> str:
             local = address.is_loopback
             normalized_host = f"[{address.compressed}]" if address.version == 6 else address.compressed
         except ValueError:
+            address = None
             normalized_host = host.encode("idna").decode("ascii").lower()
             if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", normalized_host) or ".." in normalized_host:
                 raise ValueError()
             local = normalized_host == "localhost"
-        if parts.scheme == "http" and not local:
-            raise ValueError()
         netloc = normalized_host + (f":{port}" if port is not None else "")
-        return urlunsplit((parts.scheme, netloc, parts.path.rstrip("/"), "", ""))
+        normalized = urlunsplit((parts.scheme, netloc, parts.path.rstrip("/"), "", ""))
+        needs_permission = parts.scheme == "http" and not local
+        if needs_permission and (
+            not isinstance(address, ipaddress.IPv4Address) or not any(address in network for network in _LAN_NETWORKS)
+            or port is None or value.removesuffix("/") != normalized
+            or not re.fullmatch(r"(?:/[A-Za-z0-9_-]+)*/?", parts.path)
+        ):
+            raise ValueError()
+        return normalized, needs_permission
     except (ValueError, UnicodeError):
-        raise ValueError("Use HTTPS, or HTTP on a loopback host, without credentials, query or fragment.") from None
+        raise ValueError("Invalid model endpoint. Use HTTPS, local HTTP or a trusted private IPv4 endpoint.") from None
+
+
+def _stored_base_url(value: str) -> str:
+    # A revoked channel must still be readable so its credential and record can be removed.
+    return _parse_base_url(value)[0]
+
+
+def _has_local_consent(endpoint: str) -> bool:
+    root = Path(os.environ.get("LOCALAPPDATA", ""))
+    if os.name != "nt" or not root.is_absolute() or not re.fullmatch(r"[A-Za-z]:", root.drive):
+        return False
+    path = root / "OpenPilot" / "trusted-model-http.txt"
+    try:
+        # Reject junctions, symlinks and devices before following or opening the file.
+        directory = path.parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        entry = path.lstat()
+        if not stat.S_ISREG(entry.st_mode) or entry.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        with path.open("rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 2048:
+                return False
+            data = file.read(info.st_size + 1)
+        return len(data) == info.st_size and data.strip() == endpoint.encode("ascii")
+    except OSError:
+        return False
+
+
+def validated_base_url(value: str) -> str:
+    """Recheck local consent on the worker at configuration and dispatch time."""
+    normalized, needs_permission = _parse_base_url(value)
+    if needs_permission and not _has_local_consent(normalized):
+        raise ValueError("This HTTP model endpoint is not trusted on this machine.")
+    return normalized
 
 
 class StrictModel(BaseModel):
@@ -113,7 +161,7 @@ class ChannelCreate(StrictModel):
     enabled: bool = True
 
     _safe_strings = field_validator("model_id", "display_name")(safe_label)
-    _safe_endpoint = field_validator("base_url")(validated_base_url)
+    _safe_endpoint = field_validator("base_url")(_stored_base_url)
 
 
 class ChannelUpdate(StrictModel):
@@ -133,7 +181,7 @@ class ChannelUpdate(StrictModel):
     @field_validator("base_url")
     @classmethod
     def safe_optional_url(cls, value):
-        return validated_base_url(value) if value is not None else value
+        return _stored_base_url(value) if value is not None else value
 
     @model_validator(mode="after")
     def prevent_null_required_fields(self):

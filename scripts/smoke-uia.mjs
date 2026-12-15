@@ -210,9 +210,10 @@ export async function verifyNotepadDiscovery({ evaluate, eventually, notepad, ru
     editor_path: path.map(({ children, ...node }) => node),
   }, null, 2))
   await evaluate(`document.querySelector('[data-testid="nav-home"]').click()`)
-  await eventually('real inspection summary reaches the product home', () => evaluate(
-    `document.querySelector('[data-testid="observed-context"]')?.textContent.includes(${JSON.stringify(fixture.title)})`), fixtureMs)
+  assert.equal(await evaluate(`document.body.innerText.includes(${JSON.stringify(fixture.title)})`), false)
   await evaluate(`document.querySelector('[data-testid="nav-desktop"]').click()`)
-  console.info('PASS Real Notepad inspection summary is shared with the product home')
+  await eventually('the inspection survives a round trip to the new task page', () => evaluate(
+    `document.querySelector('[data-testid="desktop-tree"]')?.parentElement.querySelector('h3').innerText.includes(${JSON.stringify(fixture.title)})`), fixtureMs)
+  console.info('PASS Real Notepad inspection stays in desktop tools across navigation')
   return { identity, editor, window: fixture, fixtureName: notepad.name }
 }

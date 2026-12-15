@@ -48,6 +48,7 @@ const bridge: OpenPilotBridge = {
   setDefaultModel: (options) => ipcRenderer.invoke(IPC.setDefaultModel, options),
   assignAgentModel: (options) => ipcRenderer.invoke(IPC.assignAgentModel, options),
   assignTaskModel: (options) => ipcRenderer.invoke(IPC.assignTaskModel, options),
+  promptModelCredential: (options) => ipcRenderer.invoke(IPC.promptModelCredential, options),
   setModelCredential: (options) => ipcRenderer.invoke(IPC.setModelCredential, options),
   deleteModelCredential: (options) => ipcRenderer.invoke(IPC.deleteModelCredential, options),
   getModelCredentialStatus: (options) => ipcRenderer.invoke(IPC.getModelCredentialStatus, options)

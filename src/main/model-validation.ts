@@ -1,4 +1,6 @@
+import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
 import { isIP } from 'node:net'
+import { join } from 'node:path'
 import {
   MODEL_AGENT_ROLES, MODEL_CAPABILITY_NAMES, MODEL_LIMITS, MODEL_PROVIDER_IDS,
   type ModelCapabilities, type ModelChannel, type ModelMethod, type ModelRequestMap, type ModelResponseMap,
@@ -35,8 +37,39 @@ function inputCapabilities(value: unknown): boolean {
     (value.source === undefined || value.source === 'user') &&
     MODEL_CAPABILITY_NAMES.every((name) => value[name] === undefined || typeof value[name] === 'boolean')
 }
-function baseUrl(value: unknown): value is string {
+// Never normalize aliases (hex/octal hosts, dot paths, escaped segments) into a trusted URL.
+function privateHttpUrl(value: string): string | undefined {
+  const match = /^http:\/\/([0-9.]+):([1-9][0-9]{0,4})(?:\/[a-zA-Z0-9_-]+)*\/?$/.exec(value)
+  if (!match || isIP(match[1]) !== 4 || Number(match[2]) > 65535) return
+  if (!/^(?:10\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|192\.168\.)/.test(match[1])) return
+  return value.replace(/\/$/, '')
+}
+
+function trustedPrivateHttpUrl(endpoint: string): boolean {
+  const root = process.env.LOCALAPPDATA
+  if (process.platform !== 'win32' || !root || !/^[a-z]:[\\/]/i.test(root)) return false
+  try {
+    const dir = join(root, 'OpenPilot')
+    const file = join(dir, 'trusted-model-http.txt')
+    // Only this local regular file, never a renderer-supplied path, device or junction.
+    if (!lstatSync(dir).isDirectory() || !lstatSync(file).isFile()) return false
+    const fd = openSync(file, 'r')
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.size < 1 || stat.size > 2048) return false
+      const data = Buffer.alloc(stat.size + 1)
+      if (readSync(fd, data, 0, data.length, 0) !== stat.size) return false
+      // latin1 preserves non-ASCII bytes, which must never match an ASCII endpoint.
+      return data.toString('latin1', 0, stat.size).replace(/^[\t-\r ]+|[\t-\r ]+$/g, '') === endpoint
+    } finally { closeSync(fd) }
+  } catch { return false }
+}
+
+function baseUrl(value: unknown, mode: 'request' | 'stored' = 'request'): value is string {
   if (!text(value, 1, 2048) || /[\s\\]/u.test(value)) return false
+  // Revoked channels remain readable for credential removal and deletion. Never cache consent.
+  const endpoint = privateHttpUrl(value)
+  if (endpoint) return mode === 'stored' || trustedPrivateHttpUrl(endpoint)
   try {
     const authority = /^https?:\/\/([^/]+)/i.exec(value)?.[1]
     if (!authority || authority.includes('@')) return false
@@ -72,13 +105,18 @@ export function parseModelRequest<K extends ModelMethod>(method: K, value: unkno
     case 'createModelChannel': valid = configuration(value, false); break
     case 'updateModelChannel':
       valid = keys(value, ['channel_id', 'changes']) && uuid(value.channel_id) && configuration(value.changes, true); break
-    case 'testModelChannel': case 'listChannelModels':
+    case 'testModelChannel':
+      valid = keys(value, ['channel_id', 'timeout_ms', 'probe']) && uuid(value.channel_id) && timeout(value.timeout_ms) &&
+        (value.probe === undefined || value.probe === 'text' || value.probe === 'json'); break
+    case 'listChannelModels':
       valid = keys(value, ['channel_id', 'timeout_ms']) && uuid(value.channel_id) && timeout(value.timeout_ms); break
     case 'setDefaultModel': valid = keys(value, ['channel_id']) && channelId(value.channel_id); break
     case 'assignAgentModel': valid = keys(value, ['role', 'channel_id']) && channelId(value.channel_id) &&
       MODEL_AGENT_ROLES.includes(value.role as typeof MODEL_AGENT_ROLES[number]); break
     case 'assignTaskModel': valid = keys(value, ['task_type', 'channel_id']) && channelId(value.channel_id) && taskType(value.task_type); break
-    case 'setModelCredential': valid = keys(value, ['channel_id', 'api_key']) && uuid(value.channel_id) &&
+    case 'setModelCredential': valid = keys(value, ['channel_id', 'api_key', 'expected_base_url', 'expected_provider_id']) && uuid(value.channel_id) &&
+      (value.expected_base_url === undefined && value.expected_provider_id === undefined ||
+        baseUrl(value.expected_base_url) && MODEL_PROVIDER_IDS.includes(value.expected_provider_id as typeof MODEL_PROVIDER_IDS[number])) &&
       text(value.api_key, 1, MODEL_LIMITS.maxApiKeyBytes) && Buffer.byteLength(value.api_key, 'utf8') <= MODEL_LIMITS.maxApiKeyBytes; break
     case 'deleteModelChannel': case 'deleteModelCredential': case 'getModelCredentialStatus':
       valid = keys(value, ['channel_id']) && uuid(value.channel_id); break
@@ -98,7 +136,7 @@ function credentialReference(value: unknown): value is string | null {
 function channel(value: unknown): value is ModelChannel {
   return record(value) && keys(value, ['id', ...CONFIG_FIELDS, 'api_key_reference', 'created_at', 'updated_at']) &&
     uuid(value.id) && MODEL_PROVIDER_IDS.includes(value.provider_id as typeof MODEL_PROVIDER_IDS[number]) &&
-    text(value.model_id, 1, 200) && text(value.display_name, 1, 200) && baseUrl(value.base_url) &&
+    text(value.model_id, 1, 200) && text(value.display_name, 1, 200) && baseUrl(value.base_url, 'stored') &&
     credentialReference(value.api_key_reference) && capabilities(value.model_capabilities) &&
     (value.context_window === null || integer(value.context_window, 1, 20000000)) &&
     typeof value.enabled === 'boolean' && timestamp(value.created_at) && timestamp(value.updated_at)
@@ -133,7 +171,8 @@ export function modelData<K extends ModelMethod>(method: K, value: unknown): val
     case 'listChannelModels': return keys(value, ['models']) && Array.isArray(value.models) && value.models.length <= 2048 &&
       value.models.every((model) => record(model) && keys(model, ['id', 'display_name']) && text(model.id, 1, 200) &&
         (model.display_name === undefined || text(model.display_name, 1, 200)))
-    case 'testModelChannel': return keys(value, ['channel_id', 'verified', 'adapter_status', 'model_id', 'usage']) &&
+    case 'testModelChannel': return keys(value, ['channel_id', 'probe', 'verified', 'adapter_status', 'model_id', 'usage']) &&
+      (value.probe === undefined || value.probe === 'text' || value.probe === 'json') &&
       uuid(value.channel_id) && typeof value.verified === 'boolean' && value.adapter_status === 'implemented_unverified' &&
       text(value.model_id, 1, 200) && usage(value.usage)
   }
@@ -148,6 +187,10 @@ export function parseModelResponse<K extends ModelMethod>(method: K, value: unkn
   if (!record(value) || !keys(value, ['request_id', 'status', 'data', 'error']) || value.request_id !== requestId) return null
   if (httpStatus >= 200 && httpStatus < 300 && value.status === 'ok' && value.error === null && modelData(method, value.data)) {
     const data = value.data as ModelResponseMap[K]
+    // Older runtimes only tested text. Never accept their reply as JSON evidence.
+    if (method === 'testModelChannel' && record(data) &&
+        ('probe' in data ? data.probe ?? 'text' : 'text') !==
+        ('probe' in options ? options.probe ?? 'text' : 'text')) return null
     if ('channel_id' in options && options.channel_id !== null && record(data) && 'channel_id' in data && data.channel_id !== options.channel_id) return null
     if (method === 'updateModelChannel' && 'channel_id' in options && (!record(data) || !('id' in data) || data.id !== options.channel_id)) return null
     if (method === 'setDefaultModel' && 'channel_id' in options && record(data) &&

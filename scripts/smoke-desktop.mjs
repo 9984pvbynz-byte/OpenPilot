@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { launchNotepadFixture, verifyNotepadDiscovery } from './smoke-uia.mjs'
 import { launchNativeControlFixture, verifyNativeControls, verifyNotepadControl } from './smoke-control.mjs'
 import { verifyAgentNotepad } from './smoke-agent.mjs'
+import { verifyModelSettings } from './smoke-model-settings.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const electron = createRequire(import.meta.url)('electron')
@@ -172,11 +173,11 @@ async function holdRendererRequest() {
   }
 }
 
-async function smoke(scenario) {
+export async function smoke(scenario, verifyModels = verifyModelSettings) {
   const profile = await mkdtemp(join(tmpdir(), 'openpilot-smoke-'))
   const renderer = scenario === 'renderer-failure' ? await holdRendererRequest() : null
   const crashRuntime = scenario === 'runtime-crash'
-  const env = { ...process.env, ELECTRON_ENABLE_LOGGING: '1', LOCALAPPDATA: profile }
+  const env = { ...process.env, ELECTRON_ENABLE_LOGGING: '1', LOCALAPPDATA: profile, XDG_DATA_HOME: profile }
   delete env.ELECTRON_RUN_AS_NODE
   delete env.ELECTRON_RENDERER_URL
   if (renderer) env.ELECTRON_RENDERER_URL = renderer.url
@@ -276,7 +277,7 @@ async function smoke(scenario) {
       'listModelProviders', 'listModelChannels', 'createModelChannel', 'updateModelChannel',
       'deleteModelChannel', 'testModelChannel', 'listChannelModels', 'getModelRouting',
       'setDefaultModel', 'assignAgentModel', 'assignTaskModel', 'setModelCredential',
-      'deleteModelCredential', 'getModelCredentialStatus',
+      'promptModelCredential', 'deleteModelCredential', 'getModelCredentialStatus',
       'createAgentTask', 'getAgentTask', 'listAgentTasks', 'getAgentTaskEvents',
       'pauseAgentTask', 'resumeAgentTask', 'cancelAgentTask', 'verifyAgentTask', 'recoverAgentTask',
       'prepareAgentStep', 'executeAgentStep', 'listAgentAuthorizations', 'decideAgentAuthorization', 'listAgentTools',
@@ -295,6 +296,10 @@ async function smoke(scenario) {
     })
     assert.equal(anonymous.status, 401, 'An unauthenticated health request is rejected')
     await anonymous.body?.cancel()
+
+    if (scenario === 'models') {
+      await verifyModels({ page, evaluate, eventually, root, runtimePort: runtime.port, desktopPid: desktop.pid })
+    }
 
     if (scenario === 'notepad' || scenario === 'notepad-control' || scenario === 'agent') {
       notepad = await launchNotepadFixture(profile, eventually, scenario === 'agent' ? 'OpenPilot owned baseline 2.0' : '')
@@ -326,8 +331,8 @@ async function smoke(scenario) {
         return state.state === 'failed' && state.error
       }, shutdownMs)
       if (process.argv.includes('--frontend')) {
-        assert.equal(await evaluate(page, `document.querySelector('[data-testid="ai-core"]')?.dataset.state`), 'FAILED')
-        assert.match(await evaluate(page, `document.querySelector('[data-testid="agent-state"]')?.textContent`), /Runtime/)
+        assert.equal(await evaluate(page, `Boolean(document.querySelector('[data-testid="runtime-error"]')?.getClientRects().length)`), true)
+        assert.equal(await evaluate(page, `document.querySelector('[data-testid="task-create"]').disabled`), true)
         assert.equal(await evaluate(page, `document.querySelector('[data-testid="desktop-list-submit"]').disabled`), true)
       }
       await confirmRuntimeGone(runtime)
@@ -382,22 +387,26 @@ async function smoke(scenario) {
   }
 }
 
-if (process.argv.includes('--agent')) {
-  assert.equal(process.platform, 'win32', 'Agent acceptance requires an interactive Windows desktop')
-  await smoke('agent')
-} else if (process.argv.includes('--native-control')) {
-  assert.equal(process.platform, 'win32', 'Control acceptance requires an interactive Windows desktop')
-  await smoke('native-control')
-} else if (process.argv.includes('--control')) {
-  assert.equal(process.platform, 'win32', 'Control acceptance requires an interactive Windows desktop')
-  await smoke('notepad-control')
-  await smoke('native-control')
-} else if (process.argv.includes('--uia')) {
-  assert.equal(process.platform, 'win32', 'The Notepad smoke requires an interactive Windows desktop')
-  await smoke('notepad')
-} else {
-  await smoke('normal')
-  await smoke('runtime-crash')
-  await smoke('invalid-renderer')
-  await smoke('renderer-failure')
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes('--models')) {
+    await smoke('models')
+  } else if (process.argv.includes('--agent')) {
+    assert.equal(process.platform, 'win32', 'Agent acceptance requires an interactive Windows desktop')
+    await smoke('agent')
+  } else if (process.argv.includes('--native-control')) {
+    assert.equal(process.platform, 'win32', 'Control acceptance requires an interactive Windows desktop')
+    await smoke('native-control')
+  } else if (process.argv.includes('--control')) {
+    assert.equal(process.platform, 'win32', 'Control acceptance requires an interactive Windows desktop')
+    await smoke('notepad-control')
+    await smoke('native-control')
+  } else if (process.argv.includes('--uia')) {
+    assert.equal(process.platform, 'win32', 'The Notepad smoke requires an interactive Windows desktop')
+    await smoke('notepad')
+  } else {
+    await smoke('normal')
+    await smoke('runtime-crash')
+    await smoke('invalid-renderer')
+    await smoke('renderer-failure')
+  }
 }

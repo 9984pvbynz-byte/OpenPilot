@@ -16,7 +16,7 @@ export async function createTaskFromUI(evaluate, eventually, goal) {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, ${JSON.stringify(goal)});
     input.dispatchEvent(new Event('input', {bubbles:true}));
   })()`)
-  await evaluate(`document.querySelector('.composer button').click()`)
+  await evaluate(`document.querySelector('[data-testid="task-create"]').click()`)
   await eventually('the home composer creates a persistent backend Task', () => evaluate(
     `Boolean(document.querySelector('[data-testid="task-identity"]')?.dataset.taskId)`), 15_000)
   const taskId = await evaluate(`document.querySelector('[data-testid="task-identity"]').dataset.taskId`)
@@ -46,21 +46,30 @@ export async function agentAction(evaluate, tool_id, input) {
 
 export async function finishPreparedInUI(evaluate, eventually) {
   await evaluate(`document.querySelector('[data-testid="nav-task"]').click()`)
+  // The desktop tools stay mounted in the background so their selection survives navigation.
+  const thread = (selector, property) => evaluate(
+    `document.querySelector(${JSON.stringify('.task-thread ' + selector)})?.${property}`)
   await eventually('the UI shows the exact pending authorization', () => evaluate(
-    `Boolean(document.querySelector('[data-testid="authorization-grant"]'))`), 15_000)
-  await evaluate(`document.querySelector('[data-testid="authorization-grant"]').click()`)
-  await eventually('the granted step can execute', () => evaluate(
-    `document.querySelector('[data-testid="task-execute"]')?.disabled === false`), 15_000)
-  await evaluate(`document.querySelector('[data-testid="task-execute"]').click()`)
-  await eventually('the backend records tool verification and waits for final verification', () => evaluate(
-    `document.querySelector('[data-testid="task-identity"]')?.dataset.status === 'VERIFYING'`), 15_000)
-  assert.equal(await evaluate(`document.querySelector('[data-testid="ai-core"]')?.dataset.state`), 'VERIFYING')
-  await evaluate(`document.querySelector('[data-testid="task-verify"]').click()`)
+    `document.querySelector('.task-thread [data-testid="authorization-grant"]')?.disabled === false`), 15_000)
+  const scope = JSON.parse(await thread('[data-testid="authorization-scope"]', 'textContent'))
+  assert.equal(scope.tool_id, 'desktop.control.set-value')
+  assert.equal(await thread('.thread-authorization blockquote', 'textContent'), scope.input.value)
+  await thread('[data-testid="authorization-grant"]', 'click()')
+  await eventually('the granted step can execute', async () =>
+    await thread('[data-testid="task-execute"]', 'disabled') === false, 15_000)
+  await thread('[data-testid="task-execute"]', 'click()')
+  await eventually('the backend waits for final verification and the readback button is ready', async () =>
+    await thread('[data-testid="task-status"]', 'dataset.status') === 'VERIFYING' &&
+    await thread('[data-testid="task-verify"]', 'disabled') === false, 15_000)
+  await thread('[data-testid="task-verify"]', 'click()')
   await eventually('the independent readback completes the declared task condition', () => evaluate(
     `document.querySelector('[data-testid="task-identity"]')?.dataset.status === 'COMPLETED'`), 15_000)
   await eventually('the frontend receives the persisted completion event', () => evaluate(
     `Boolean(document.querySelector('[data-testid="task-event"][data-event-type="task.completed"]'))`), 15_000)
-  assert.equal(await evaluate(`document.querySelector('[data-testid="ai-core"]')?.dataset.state`), 'COMPLETED')
+  const readback = '.thread-readback[data-verification-status="VERIFIED"] blockquote'
+  assert.ok(await thread(readback, 'getClientRects().length'), 'The verified value is visible outside the collapsed details')
+  assert.equal(await thread(readback, 'textContent'), scope.input.value)
+  assert.equal(await thread('[data-testid="task-details"]', 'open'), false)
   const sequences = await evaluate(`Array.from(document.querySelectorAll('[data-testid="task-event"]'), row => Number(row.dataset.sequence))`)
   assert.ok(sequences.length > 0)
   assert.deepEqual(sequences, [...new Set(sequences)].sort((a, b) => a-b))

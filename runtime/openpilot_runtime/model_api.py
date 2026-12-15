@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse
 
 from .model_provider.contracts import (
     MODEL_ROLES, ChannelCreate, ChannelUpdate, GenerationRequest, Message, ModelAdapter,
-    ModelProviderError, RoutingConfig,
+    ModelProviderError, ProviderId, RoutingConfig,
 )
 from .model_provider.credentials import WindowsCredentialManager
 from .model_provider.openai_compatible import OpenAICompatibleAdapter
@@ -39,12 +39,14 @@ TaskType = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
 ERROR_MESSAGES = {
     "UNAUTHORIZED": "Unauthorized.",
     "INVALID_REQUEST": "Model request parameters are invalid.",
+    "INVALID_BASE_URL": "This model endpoint is not trusted on this machine.",
     "PAYLOAD_TOO_LARGE": "Model request is too large.",
     "CHANNEL_NOT_FOUND": "The configured model channel does not exist.",
     "CHANNEL_DISABLED": "The configured model channel is disabled.",
     "PROVIDER_NOT_IMPLEMENTED": "This provider adapter has not been implemented.",
     "MODEL_TIMEOUT": "The model request timed out. It will not be automatically retried.",
     "MODEL_BUSY": "The model request limit has been reached.",
+    "MODEL_JSON_INVALID": "The model did not return the expected JSON test result.",
     "MODEL_STOPPING": "Model services are stopping.",
     "MODEL_UNAUTHORIZED": "The model service rejected the credentials.",
     "MODEL_RATE_LIMITED": "The model service rate limit was reached. No retry was sent.",
@@ -84,6 +86,10 @@ class ConnectionRequest(ChannelRequest):
     timeout_ms: Annotated[int, Field(ge=1000, le=120_000)] = 30_000
 
 
+class TestRequest(ConnectionRequest):
+    probe: Literal["text", "json"] = "text"
+
+
 class DefaultRequest(ModelRequest):
     channel_id: UUIDText | None
 
@@ -98,6 +104,15 @@ class TaskRequest(DefaultRequest):
 
 class CredentialRequest(ChannelRequest):
     api_key: SecretStr
+    expected_provider_id: ProviderId | None = None
+    expected_base_url: Annotated[str, Field(min_length=1, max_length=2048)] | None = None
+
+    def binding(self) -> tuple[str, str] | None:
+        if "expected_provider_id" not in self.model_fields_set and "expected_base_url" not in self.model_fields_set:
+            return None  # Legacy authenticated callers don't use a native prompt.
+        if self.expected_provider_id is None or self.expected_base_url is None:
+            raise ModelProviderError("INVALID_REQUEST", "The endpoint binding is incomplete.")
+        return self.expected_provider_id, self.expected_base_url
 
 
 def model_error(request_id: str, status: int, code: str, retry_after: float | None = None) -> JSONResponse:
@@ -169,23 +184,44 @@ class ModelApi:
             else:
                 self._service.close()
 
-    def _connection(self, service: ModelProviderService, data: ConnectionRequest, *, listing: bool) -> dict[str, Any]:
-        channel = service.resolve(channel_id=data.channel_id, required_capabilities=[] if listing else ["text_generation"])
+    def _connection(self, service: ModelProviderService, data: ConnectionRequest) -> dict[str, Any]:
+        # Only these fixed probes are available to the desktop. No prompts, tools or
+        # task data from the renderer are forwarded to a model.
+        generation = None
+        if isinstance(data, TestRequest):
+            structured = data.probe == "json"
+            generation = GenerationRequest(
+                messages=[Message(role="user", content='Return only the JSON object {"ok":true}.' if structured else "Reply with OK.")],
+                output_schema={
+                    "type": "object", "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"], "additionalProperties": False,
+                } if structured else None,
+                max_output_tokens=64 if structured else 16, timeout_ms=data.timeout_ms,
+            )
+        required = generation.effective_required_capabilities() if generation else []
+        channel = service.resolve(channel_id=data.channel_id, required_capabilities=required)
         adapter = service.registry.get_adapter(channel.provider_id)
         secret = service.credentials.get(channel.api_key_reference) if channel.api_key_reference else None
         if channel.api_key_reference and secret is None:
             raise ModelProviderError("CREDENTIAL_NOT_FOUND", "The channel credential is missing.")
-        if listing:
+        if generation is None:
             return {"models": adapter.list_models(channel, secret, data.timeout_ms)}
-        result = adapter.generate(channel, GenerationRequest(
-            messages=[Message(role="user", content="Reply with OK.")],
-            max_output_tokens=16, timeout_ms=data.timeout_ms,
-        ), secret)
+        result = adapter.generate(channel, generation, secret)
         if not result.text.strip():
             raise ModelProviderError("MODEL_RESPONSE_INVALID", "The model produced no text for the test.")
+        if generation.output_schema is not None:
+            # Preserve duplicate keys and distinguish a boolean from the integer 1.
+            try:
+                pairs = json.loads(result.text, object_pairs_hook=tuple)
+            except (ValueError, RecursionError):
+                pairs = None
+            if (not isinstance(pairs, tuple) or len(pairs) != 1 or pairs[0][0] != "ok"
+                    or pairs[0][1] is not True or result.finish_reason not in (None, "stop")):
+                raise ModelProviderError("MODEL_JSON_INVALID", "Unexpected structured test result.")
         return {
             "channel_id": channel.id, "verified": True, "adapter_status": service.registry.get(channel.provider_id).status,
             "model_id": channel.model_id, "usage": result.usage,
+            **({"probe": data.probe} if isinstance(data, TestRequest) and "probe" in data.model_fields_set else {}),
         }
 
     def router(self) -> APIRouter:
@@ -244,13 +280,15 @@ class ModelApi:
             ("channels/create", CreateRequest, lambda service, data: dump(service.create_channel(data.model_dump(exclude={"request_id"})))),
             ("channels/update", UpdateRequest, lambda service, data: dump(service.update_channel(data.channel_id, data.changes))),
             ("channels/delete", ChannelRequest, lambda service, data: changed_id(service.delete_channel(data.channel_id), data.channel_id)),
-            ("channels/test", ConnectionRequest, lambda service, data: self._connection(service, data, listing=False)),
-            ("models/list", ConnectionRequest, lambda service, data: self._connection(service, data, listing=True)),
+            ("channels/test", TestRequest, self._connection),
+            ("models/list", ConnectionRequest, self._connection),
             ("routing/get", ModelRequest, lambda service, data: dump(service.get_routing())),
             ("routing/default", DefaultRequest, lambda service, data: dump(service.set_default(data.channel_id))),
             ("routing/role", RoleRequest, lambda service, data: dump(service.assign_role(data.role, data.channel_id))),
             ("routing/task", TaskRequest, lambda service, data: dump(service.assign_task_type(data.task_type, data.channel_id))),
-            ("credentials/set", CredentialRequest, lambda service, data: changed_id(service.set_credential(data.channel_id, data.api_key.get_secret_value()), data.channel_id)),
+            ("credentials/set", CredentialRequest, lambda service, data: changed_id(service.set_credential(
+                data.channel_id, data.api_key.get_secret_value(), expected_endpoint=data.binding(),
+            ), data.channel_id)),
             ("credentials/delete", ChannelRequest, lambda service, data: changed_id(service.delete_credential(data.channel_id), data.channel_id)),
             ("credentials/status", ChannelRequest, lambda service, data: {"configured": service.credential_status(data.channel_id), "storage": "windows-credential-manager"}),
         )

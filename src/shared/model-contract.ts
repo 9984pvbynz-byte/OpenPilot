@@ -50,8 +50,10 @@ export interface ModelRouting {
 export interface ModelCredentialStatus { configured: boolean; storage: 'windows-credential-manager' }
 export interface ModelChannelIdentity { channel_id: string }
 export interface ModelConnectionOptions extends ModelChannelIdentity { timeout_ms?: number }
+export type ModelProbe = 'text' | 'json'
 export interface ModelChannelTest {
   channel_id: string
+  probe?: ModelProbe
   verified: boolean
   adapter_status: 'implemented_unverified'
   model_id: string
@@ -70,13 +72,13 @@ export interface ModelRequestMap {
   createModelChannel: ModelChannelConfig
   updateModelChannel: { channel_id: string; changes: Partial<ModelChannelConfig> }
   deleteModelChannel: ModelChannelIdentity
-  testModelChannel: ModelConnectionOptions
+  testModelChannel: ModelConnectionOptions & { probe?: ModelProbe }
   listChannelModels: ModelConnectionOptions
   getModelRouting: ModelEmptyOptions
   setDefaultModel: { channel_id: string | null }
   assignAgentModel: { role: ModelAgentRole; channel_id: string | null }
   assignTaskModel: { task_type: string; channel_id: string | null }
-  setModelCredential: { channel_id: string; api_key: string }
+  setModelCredential: { channel_id: string; api_key: string; expected_base_url?: string; expected_provider_id?: ModelProviderId }
   deleteModelCredential: ModelChannelIdentity
   getModelCredentialStatus: ModelChannelIdentity
 }
