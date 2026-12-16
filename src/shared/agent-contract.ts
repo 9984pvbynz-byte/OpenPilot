@@ -1,3 +1,5 @@
+import type { CatalogId, ExtensionId } from './tool-catalog'
+
 export const TASK_STATUSES = ['CREATED', 'UNDERSTANDING', 'ANALYZING', 'PLANNING', 'AWAITING_CONFIRMATION', 'EXECUTING', 'VERIFYING', 'COMPLETED', 'FAILED', 'UNKNOWN', 'PAUSED', 'CANCELLED'] as const
 export type TaskStatus = typeof TASK_STATUSES[number]
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
@@ -9,7 +11,8 @@ export const AUTOMATIC_TOOLS = ['desktop.control.compare-values', 'desktop.contr
 export const OPEN_APP_IDS = ['dingtalk', 'notepad', 'calculator'] as const
 export type OpenAppId = typeof OPEN_APP_IDS[number]
 export interface AppWindowVerification { property: 'app_window'; app_id: OpenAppId }
-export type AgentToolId = ManualToolId | typeof AUTOMATIC_TOOLS[number]
+export type AgentToolId = ManualToolId | typeof AUTOMATIC_TOOLS[number] | ExtensionId
+export interface ToolOutputVerification { property: 'tool_output'; tool_id: ExtensionId }
 export const TEXT_LIMITS = { document: 65536, chunk: 1024, quote: 256, answer: 512, sources: 2 } as const
 export interface AgentTask {
   task_id: string; goal: string; normalized_goal: string | null; status: TaskStatus; current_step_id: string | null
@@ -36,7 +39,7 @@ export interface QuoteVerification {
   source_index: number; quote_start: number; quote: string
 }
 export interface AgentStep {
-  step_id: string; task_id: string; tool_id: AgentToolId; input: JsonObject; verification: AgentVerification | ComparisonVerification | QuoteVerification | AppWindowVerification | null
+  step_id: string; task_id: string; tool_id: AgentToolId; input: JsonObject; verification: AgentVerification | ComparisonVerification | QuoteVerification | AppWindowVerification | ToolOutputVerification | null
   field_plan?: { field: string; value: string }[] | null
   observation_plan?: { kind: 'compare' | 'read' | 'locate'; titles: string[]; control: string | null; start: number | null } | null
   view_expired?: boolean
@@ -57,7 +60,8 @@ export interface AgentAuthorization {
   created_at: string; expires_at: string; decided_at: string | null
 }
 export interface AgentTool {
-  tool_id: AgentToolId; name: string; description: string; input_schema: JsonObject; output_schema: JsonObject
+  tool_id: AgentToolId | CatalogId; name: string; description: string; input_schema: JsonObject; output_schema: JsonObject
+  category?: string; entry?: 'manual' | 'both' | 'registered'; unavailable_reason?: string | null
   risk_level: RiskLevel; required_permissions: string[]; timeout: number; capabilities: string[]; verification_strategy: string
 }
 export interface TaskDetail { task: AgentTask; steps: AgentStep[]; executions: AgentExecution[]; authorizations: AgentAuthorization[] }
@@ -82,7 +86,7 @@ export interface AgentRequestMap {
   cancelAgentTask: TaskCommand
   verifyAgentTask: TaskCommand
   recoverAgentTask: TaskCommand
-  prepareAgentStep: TaskCommand & { tool_id: ManualToolId; input: JsonObject; verification?: AgentVerification | null }
+  prepareAgentStep: TaskCommand & { tool_id: ManualToolId | ExtensionId; input: JsonObject; verification?: AgentVerification | null }
   executeAgentStep: TaskCommand & { step_id: string }
   listAgentAuthorizations: TaskIdentity
   decideAgentAuthorization: TaskCommand & { authorization_id: string; decision: 'grant' | 'deny' }

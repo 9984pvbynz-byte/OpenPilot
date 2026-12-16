@@ -39,7 +39,13 @@ Runtime 仅绑定 `127.0.0.1`；所有 HTTP/WS 使用 Main 持有的会话 Beare
 
 `TaskDetail={task,steps,executions,authorizations}`。详情与 task.last_sequence 在一个事务读取。字段定义见 Python `agent/contracts.py` 与 TypeScript `shared/agent-contract.ts`；未知参数拒绝，不接受 Renderer 提交状态、事件、风险等级、授权范围或执行输出。
 
-`tools/list` 返回九种工具：五种[可手动准备的桌面工具](#手动步骤与共用验证条件)，以及仅供自动任务使用的比对、分段阅读、引文核验和[单应用启动](#单应用启动)。工具注册不代表能绕过任务直接调用。
+`tools/list` 返回 Runtime 注册的完整工具目录。主进程按响应字节预算和每项工具的 ID、结构及权限字段校验，拒绝重复 ID。保留五种[可手动准备的桌面工具](#手动步骤与共用验证条件)，以及仅供自动任务使用的比对、分段阅读、引文核验和[单应用启动](#单应用启动)。
+
+扩展目录在 ToolDefinition 上增加 `category`（中文分组）、`entry`（`manual` 手动步骤、`both` 手动及本地目标匹配、`registered` 仅登记）和 `unavailable_reason`（可用时为 null，否则为原因）。旧九项缺省时按原入口解释。目录与步骤共用固定 ID，登记项和依赖缺失项在准备授权之前返回 `TOOL_UNAVAILABLE`。不提供动态加载、脚本或任意函数调用接口。
+
+扩展步骤沿用 `steps/prepare`、单次授权、`steps/execute`，由 Runtime 根据定义校验输入。调用方省略 verification，支持独立重复读取或计算的步骤由 Runtime 绑定 `{property:"tool_output",tool_id}`，复核比较原始输出与独立结果，变化或证据不全返回 UNKNOWN。写入只可核查产物，不能重做。手动核验仅覆盖当前步骤。扩展步骤的输入和返回值保存在本机任务记录，模型不接收这些内容。路径相对本机 OpenPilot 数据目录下的 `workspace`，拒绝绝对路径、上级目录和链接。限制见[目录](../development/agent-tool-roadmap.md)。
+
+窗口修改与键鼠仅供手动任务，参数包含 `hwnd`、`pid`、`title` 完整窗口身份。鼠标使用物理屏幕坐标，键盘还须提供当前焦点标准 Edit 的 `edit_hwnd`。授权包含激活该窗口，执行前复核输入空闲、目标窗口、控件或落点。仅返回输入事件数的操作使用 `observe`，没有可直接完成任务的验证条件。窗口状态与位置可以重新读取。OCR 依赖 Windows 语言包及可选 WinRT 绑定。Office 转 PDF 仅使用固定安装位置的 LibreOffice 和临时独立配置。
 
 ## 桌面选择
 
@@ -83,6 +89,7 @@ API 省略 `mode` 时仍为手动。首页读取到规划角色或默认渠道�
 - 步骤输入为 `{"app_id":"dingtalk","timeout_ms":4000}`。仅支持钉钉 `dingtalk`、记事本 `notepad` 和计算器 `calculator`。风险为 `HIGH`，独立验证条件为 `{"property":"app_window","app_id":"dingtalk"}`。
 - 先按可执行文件或应用包身份查找可见窗口；钉钉还校验安装位置及签名。已有窗口就复用，否则只尝试启动一次。找不到可信安装返回 `APP_NOT_AVAILABLE`。创建进程前复核任务、授权、桌面输入及本次 4 秒时限，过时拒绝启动。已进入系统调用后超时只结束等待。
 - 启动后在 2.8 秒观察期内未确认窗口，执行结果为 `UNKNOWN / APP_OPEN_UNKNOWN`。成功观测后再独立读取，应用、窗口句柄和 PID 必须一致。例如 `task.result.evidence` 为 `{"fresh":true,"property":"app_window","observed":{"app_id":"dingtalk","hwnd":8,"pid":9}}`。只证明该应用窗口可见，不保证新开进程、置顶、已登录或业务就绪。
+- `app_window` 的 `hwnd` 和 `pid` 属于同一个应用窗口。Windows 计算器由系统 `ApplicationFrameHost.exe` 托管时，每次观察均检查可见宿主、直接子窗口及计算器进程的包身份，记录计算器子窗口的句柄和所属进程。该证据仅用于应用启动核验，控件发现仍通过窗口列表取得顶层窗口。
 - 窗口身份变化时返回 `UNKNOWN / APP_WINDOW_CHANGED`。「重新核查」只读原执行所记录的窗口身份，不重复启动。没有成功观测记录时无法自动复核（`APP_WINDOW_UNCONFIRMED`），请手动查看桌面。
 
 ### 本地观察计划

@@ -1,4 +1,5 @@
 import type { TaskDetail } from '../shared/agent-contract';
+import { extensionId } from '../shared/tool-catalog';
 import { useAgentSession } from './agent-session';
 import { targetLabel, TaskAuthorizationRequests } from './task-authorization';
 import { citedAnswer, TaskControls, taskMessage, TOOL_NAMES, VerificationBadge, verifiedComparison } from './task-status';
@@ -70,6 +71,7 @@ function TaskDetails({ detail, editGoal }: { detail: TaskDetail; editGoal: () =>
         {execution.work_may_continue && ' · 操作可能仍在进行'}</p>
       <small>执行 ID：{execution.execution_id}</small>
       {execution.error && <pre>{JSON.stringify(execution.error, null, 2)}</pre>}
+      {execution.output && extensionId(execution.tool_id) && <pre>{JSON.stringify(execution.output, null, 2)}</pre>}
       {execution.evidence && <pre>{JSON.stringify(execution.evidence, null, 2)}</pre>}
     </details>)}
     {task.result && <details>
@@ -114,6 +116,7 @@ export function TaskWorkbench({ editGoal, openDesktop }: { editGoal: () => void;
   const canCheck = !!step?.verification && !!step.execution_id && (step.tool_id !== 'desktop.app.open' || step.status === 'SUCCEEDED');
   const canPrepare = !automatic && (task.status === 'CREATED' || task.status === 'PLANNING' && step?.status !== 'PREPARED');
   const manualCheck = !automatic && task.status === 'VERIFYING';
+  const output = step && extensionId(step.tool_id) && detail.executions.find(item => item.execution_id === step.execution_id)?.output;
   const confirmed = detail.steps.filter(item => item.continue_after_verify && item.verified_evidence?.fresh === true).length;
   const planned = detail.steps[0]?.field_plan?.length;
   const command = () => ({ task_id: task.task_id, command_id: crypto.randomUUID() });
@@ -126,6 +129,10 @@ export function TaskWorkbench({ editGoal, openDesktop }: { editGoal: () => void;
     {confirmed > 0 && task.status !== 'COMPLETED' && <small>此前已核对 {confirmed} 项写入{planned ? `，清单共 ${planned} 项` : ''}{['CANCELLED', 'FAILED', 'UNKNOWN'].includes(task.status) ? '，未自动撤销。' : '。'}</small>}
     {task.status === 'EXECUTING' && task.active_execution_id && <small>暂停或取消后，已发出的操作仍可能继续。</small>}
     <Readback {...detail} />
+    {output && <div className="thread-readback" data-testid="tool-output">
+      <small>{TOOL_NAMES[step!.tool_id]} · 本次输出</small>
+      <pre>{typeof output.text === 'string' && Object.keys(output).length === 1 ? output.text : JSON.stringify(output, null, 2)}</pre>
+    </div>}
     <TaskAuthorizationRequests />
     <div className="thread-actions">
       {canExecute && <button className="thread-primary" data-testid="task-execute" disabled={disabled}

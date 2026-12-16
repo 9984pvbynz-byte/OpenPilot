@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from ..desktop_activity import TurnInput
 from ..desktop_apps import resolve_open_goal
+from .catalog import local_goal
 from .contracts import AgentError
 from .history import materialize
 from .planner import ModelPlanner, PlannedList, SET_VALUE_AND_CONTINUE
@@ -144,6 +145,10 @@ class AgentLoop:
                     return
                 snapshot = controller.begin_planning(task_id, task["version"])
                 task = snapshot["task"]
+                if not snapshot["steps"] and (local := local_goal(task["goal"])):
+                    detail = controller.prepare_step(str(uuid4()), task_id, *local,
+                                                     expected_version=task["version"], planned_from=snapshot)
+                    continue
                 app_id = resolve_open_goal(task["goal"]) if not snapshot["steps"] else None
                 if app_id:
                     detail = controller.prepare_step(str(uuid4()), task_id, OPEN_APP, {"app_id": app_id},

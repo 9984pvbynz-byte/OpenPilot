@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { RuntimeSnapshot } from '../shared/runtime-contract';
 import type { AgentTaskOptions } from '../shared/agent-contract';
 import { DesktopDiscovery } from './desktop-discovery';
+import { ToolCatalog } from './tool-catalog';
 import { HomePage } from './home-page';
 import { TaskWorkbench } from './task-workbench';
 import { SettingsPage } from './settings-page';
@@ -25,6 +26,7 @@ function ConnectionDetails({ snapshot }: { snapshot: RuntimeSnapshot }) {
 
 export function ProductApp({ snapshot }: { snapshot: RuntimeSnapshot }) {
   const [page, setPage] = useState<Page>('home');
+  const [catalog, setCatalog] = useState(false);
   const [settings, setSettings] = useState<'general' | 'models' | null>(null);
   const [preferences, setPreferences] = useState(readPreferences);
   const [saveFailed, setSaveFailed] = useState(false);
@@ -155,9 +157,14 @@ export function ProductApp({ snapshot }: { snapshot: RuntimeSnapshot }) {
           preferences={preferences} modelRevision={modelRevision} onSettings={() => openSettings('models')} />}
         {page === 'task' && <TaskWorkbench editGoal={() => { setDraft(agent.detail?.task.goal ?? draft); newTask(); }}
           openDesktop={() => navigate('desktop')} />}
-        <section className="content-page desktop-page" hidden={page !== 'desktop'} aria-labelledby="desktop-heading">
+        <section className="content-page desktop-page" hidden={page !== 'desktop'} aria-label="桌面工具">
+          <div className="desktop-tabs">
+            <button aria-pressed={!catalog} onClick={() => setCatalog(false)}>控件操作</button>
+            <button data-testid="nav-catalog" aria-pressed={catalog} onClick={() => setCatalog(true)}>工具目录</button>
+          </div>
           {!connected && <p className="issue">连接已断开，以下仅为上次读取的内容。</p>}
-          <DesktopDiscovery connected={connected} preferences={preferences} />
+          <div hidden={catalog}><DesktopDiscovery connected={connected} preferences={preferences} /></div>
+          {page === 'desktop' && catalog && <ToolCatalog onPrepared={() => navigate('task')} />}
         </section>
       </main>
       {settings ? <SettingsPage initial={settings} connected={connected} preferences={preferences}

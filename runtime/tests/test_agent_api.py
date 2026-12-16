@@ -11,6 +11,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
 from openpilot_runtime.agent.native_core import NativeAgentCore
+from openpilot_runtime.agent.tools import ToolRegistry
 from openpilot_runtime.agent_api import SUFFIXES
 from test_runtime import RUNTIME_DIR, desktop_post, run_runtime
 
@@ -318,9 +319,45 @@ def test_payload_limit_and_no_generic_execution_surface(runtime):
     assert desktop_post(runtime, "/v1/agent/tasks/create", "x" * 65_537)[0] == 413
     assert desktop_post(runtime, "/v1/agent/events/publish", {"request_id": str(uuid4())})[0] == 404
     status, body = post(runtime, "tools/list")
-    assert status == 200 and len(body["data"]["tools"]) == 9
+    assert status == 200
+    assert body["data"]["tools"] == ToolRegistry().list_definitions()
     assert any(t["tool_id"] == "desktop.app.open" and t["risk_level"] == "HIGH" for t in body["data"]["tools"])
     assert {t["risk_level"] for t in body["data"]["tools"]} == {"LOW", "HIGH"}
+
+
+def test_workspace_step_is_single_use_and_requires_explicit_approval(runtime):
+    task_id = created(runtime)
+    args = {"destination": "fixture.txt", "text": "verified"}
+    status, body = mutate(runtime, "steps/prepare", task_id=task_id, tool_id="fs.write-text", input=args)
+    assert status == 200
+    step = body["data"]["steps"][0]
+    assert body["data"]["authorizations"][0]["status"] == "PENDING"
+    command = {"task_id": task_id, "step_id": step["step_id"]}
+    assert mutate(runtime, "steps/execute", **command)[0] == 403
+    grant(runtime, task_id, step["authorization_id"])
+    command_id = str(uuid4())
+    status, first = mutate(runtime, "steps/execute", command_id=command_id, **command)
+    assert status == 200 and first["data"]["task"]["status"] == "VERIFYING"
+    assert first["data"]["executions"][0]["verification_status"] == "UNKNOWN"
+    assert mutate(runtime, "steps/execute", command_id=command_id, **command)[1]["data"] == first["data"]
+    assert mutate(runtime, "steps/execute", **command)[0] == 409
+    status, body = mutate(runtime, "tasks/verify", task_id=task_id)
+    result = body["data"]["task"]["result"]
+    assert status == 200 and result["verification_status"] == "VERIFIED"
+    assert result["evidence"]["observed"] == first["data"]["executions"][0]["output"]
+
+
+def test_local_auto_goal_needs_no_planning_provider(runtime):
+    status, body = mutate(runtime, "tasks/create", mode="auto", goal="文本按行去重：一\n二\n一")
+    task = body["data"]["task"]
+    deadline = time.monotonic() + 5
+    while task["status"] not in ("COMPLETED", "UNKNOWN", "FAILED") and time.monotonic() < deadline:
+        time.sleep(0.03)
+        status, body = post(runtime, "tasks/get", task_id=task["task_id"])
+        task = body["data"]["task"]
+    assert status == 200 and task["status"] == "COMPLETED", task
+    assert task["result"]["evidence"]["observed"] == {"text": "一\n二"}
+    assert [s["tool_id"] for s in body["data"]["steps"]] == ["data.text.deduplicate"]
 
 
 @pytest.mark.parametrize("invalid", [

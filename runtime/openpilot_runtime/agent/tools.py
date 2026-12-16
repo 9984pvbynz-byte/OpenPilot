@@ -9,6 +9,7 @@ from ..desktop_api import ByHandle, ControlRef, ControlRequest, DesktopRequest, 
 from ..desktop_apps import AppId
 from ..text_comparison import CONTEXT, MAX_TEXT
 from ..text_reading import CHUNK_SIZE, MAX_ANSWER, MAX_QUOTE
+from .catalog import EXTENSIONS, models, timeout_ms, unavailable
 from .contracts import AgentError, ToolDefinition
 
 LIST = "desktop.windows.list"
@@ -316,8 +317,15 @@ class ToolRegistry:
             ToolSpec(OPEN_APP, "open-app", _OpenAppRequest, _AppWindow, "Open one supported application in an automatic task and observe its window.", True),
         )
         self._specifications = {spec.tool_id: spec for spec in specifications}
+        if self._specifications.keys() & EXTENSIONS.keys():
+            raise ValueError("An extension shadows a desktop operation.")
 
     def spec(self, tool_id: str) -> ToolSpec:
+        if isinstance(tool_id, str) and tool_id in EXTENSIONS:
+            item = EXTENSIONS[tool_id]
+            request, output = models(tool_id, _Window, _Control)
+            action = item["check"] != "repeat" and tool_id != "system.time"
+            return ToolSpec(tool_id, tool_id, request, output, item["name"], action)
         if not isinstance(tool_id, str) or tool_id not in self._specifications:
             raise AgentError("TOOL_NOT_FOUND", "The requested desktop tool is not registered.", 404)
         return self._specifications[tool_id]
@@ -327,6 +335,15 @@ class ToolRegistry:
         schema = spec.request_model.model_json_schema()
         schema["properties"].pop("request_id", None)
         schema["required"] = [field for field in schema.get("required", []) if field != "request_id"]
+        if tool_id in EXTENSIONS:
+            item = EXTENSIONS[tool_id]
+            return ToolDefinition(
+                tool_id=tool_id, name=item["name"], description=f'{item["category"]} · {item["name"]}',
+                input_schema=schema, output_schema=spec.output_model.model_json_schema(),
+                risk_level=item["risk"], required_permissions=[item["permission"]], timeout=timeout_ms(tool_id),
+                capabilities=[tool_id], verification_strategy=item["check"], category=item["category"],
+                entry=item["entry"], unavailable_reason=unavailable(tool_id),
+            )
         permission = "desktop.control.write" if spec.action else "desktop.read"
         return ToolDefinition(
             tool_id=tool_id, name=tool_id, description=spec.description,
@@ -341,7 +358,8 @@ class ToolRegistry:
         )
 
     def list_definitions(self) -> list[dict[str, Any]]:
-        return [self.get(identifier).model_dump(mode="json") for identifier in self._specifications]
+        core = [self.get(identifier).model_dump(mode="json", exclude_none=True) for identifier in self._specifications]
+        return core + [self.get(identifier).model_dump(mode="json") for identifier in EXTENSIONS]
 
     def validate_output(self, tool_id: str, value: Any) -> dict[str, Any]:
         try:

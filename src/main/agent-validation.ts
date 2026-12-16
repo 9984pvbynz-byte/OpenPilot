@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import { catalogId, extensionId, extensions, validExtensionInput } from '../shared/tool-catalog'
 import {
   AGENT_LIMITS, AUTOMATIC_TOOLS, OPEN_APP_IDS, TASK_STATUSES, TEXT_LIMITS, type AgentEvent, type AgentMethod, type AgentRequestMap, type AgentStep,
   type AgentResponseMap, type AgentResult, type ComparisonSource, type QuoteVerification, type TaskDetail, type TaskSubscription
@@ -43,6 +44,7 @@ export function validAgentVerification(value: unknown): boolean {
 }
 function toolInput(tool: unknown, value: unknown): boolean {
   if (!agentObject(value)) return false
+  if (extensionId(tool)) return validExtensionInput(tool, value)
   switch (tool) {
     case 'desktop.windows.list': return parseListDesktopOptions(value) !== null
     case 'desktop.inspect': return parseInspectDesktopOptions(value) !== null
@@ -85,7 +87,7 @@ export function parseAgentRequest<K extends AgentMethod>(method: K, value: unkno
       agentUuid(value.command_id) && agentUuid(value.authorization_id) && member(value.decision, ['grant', 'deny']); break
     case 'prepareAgentStep': valid = keys(value, ['task_id', 'command_id', 'tool_id', 'input', 'verification'], ['task_id', 'command_id', 'tool_id', 'input']) &&
       agentUuid(value.task_id) && agentUuid(value.command_id) && toolInput(value.tool_id, value.input) &&
-      (value.verification === undefined || value.verification === null || validAgentVerification(value.verification)); break
+      (value.verification == null || !extensionId(value.tool_id) && validAgentVerification(value.verification)); break
   }
   if (!valid || !json(value)) return null
   const encoded = JSON.stringify(value)
@@ -124,6 +126,10 @@ function boundedText(value: unknown, max: number): value is string {
 }
 // These steps are bound inside the automatic loop, never accepted in prepareAgentStep.
 function stepCondition(tool: string, input: ObjectValue, verification: unknown): boolean {
+  if (extensionId(tool)) {
+    const expected = extensions[tool].check === 'observe' ? null : { property: 'tool_output', tool_id: tool }
+    return validExtensionInput(tool, input) && isDeepStrictEqual(verification, expected)
+  }
   if (!member(tool, AUTOMATIC_TOOLS)) return nullable(verification, validAgentVerification)
   if (!integer(input.timeout_ms, DESKTOP_LIMITS.minTimeoutMs, DESKTOP_LIMITS.maxTimeoutMs)) return false
   switch (tool) {
@@ -151,7 +157,7 @@ function stepCondition(tool: string, input: ObjectValue, verification: unknown):
 const STEP_KEYS = ['step_id', 'task_id', 'tool_id', 'input', 'verification', 'status', 'created_at', 'execution_id', 'authorization_id']
 function step(value: unknown): boolean {
   return agentObject(value) && keys(value, [...STEP_KEYS, 'field_plan', 'observation_plan', 'view_expired', 'continue_after_verify', 'verified_evidence'], STEP_KEYS) &&
-    agentUuid(value.step_id) && agentUuid(value.task_id) && member(value.tool_id, TOOL_IDS) && objectJson(value.input) &&
+    agentUuid(value.step_id) && agentUuid(value.task_id) && (member(value.tool_id, TOOL_IDS) || extensionId(value.tool_id)) && objectJson(value.input) &&
     (value.view_expired === undefined || typeof value.view_expired === 'boolean') &&
     (value.continue_after_verify === undefined || value.continue_after_verify === false ||
       value.continue_after_verify === true && value.tool_id === 'desktop.control.set-value') &&
@@ -162,14 +168,14 @@ function step(value: unknown): boolean {
 }
 function execution(value: unknown): boolean {
   return agentObject(value) && keys(value, ['execution_id', 'task_id', 'step_id', 'tool_id', 'request_id', 'status', 'executed', 'output', 'verification_status', 'evidence', 'error', 'started_at', 'completed_at', 'work_may_continue']) &&
-    [value.execution_id, value.task_id, value.step_id, value.request_id].every(agentUuid) && member(value.tool_id, TOOL_IDS) &&
+    [value.execution_id, value.task_id, value.step_id, value.request_id].every(agentUuid) && (member(value.tool_id, TOOL_IDS) || extensionId(value.tool_id)) &&
     member(value.status, ['PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'UNKNOWN']) && (value.executed === null || typeof value.executed === 'boolean') &&
     nullable(value.output, objectJson) && member(value.verification_status, ['VERIFIED', 'FAILED', 'UNKNOWN']) && nullable(value.evidence, objectJson) &&
     nullable(value.error, objectJson) && timestamp(value.started_at) && nullable(value.completed_at, timestamp) && typeof value.work_may_continue === 'boolean'
 }
 function authorization(value: unknown): boolean {
   return agentObject(value) && keys(value, ['authorization_id', 'task_id', 'step_id', 'tool_id', 'action', 'risk_level', 'requested_scope', 'granted_scope', 'status', 'created_at', 'expires_at', 'decided_at']) &&
-    [value.authorization_id, value.task_id, value.step_id].every(agentUuid) && member(value.tool_id, TOOL_IDS) && text(value.action, 200) &&
+    [value.authorization_id, value.task_id, value.step_id].every(agentUuid) && (member(value.tool_id, TOOL_IDS) || extensionId(value.tool_id)) && text(value.action, 200) &&
     member(value.risk_level, ['LOW', 'MEDIUM', 'HIGH', 'BLOCKED']) && objectJson(value.requested_scope) && nullable(value.granted_scope, objectJson) &&
     member(value.status, ['PENDING', 'GRANTED', 'DENIED', 'EXPIRED', 'CONSUMED', 'REVOKED']) && timestamp(value.created_at) && timestamp(value.expires_at) && nullable(value.decided_at, timestamp) &&
     (value.tool_id !== 'desktop.app.open' || appAuthorization(value))
@@ -183,8 +189,21 @@ function appAuthorization({ requested_scope: scope, granted_scope, status, actio
       : status !== 'PENDING' && status !== 'DENIED' && isDeepStrictEqual(granted_scope, scope))
 }
 function tool(value: unknown): boolean {
-  return agentObject(value) && keys(value, ['tool_id', 'name', 'description', 'input_schema', 'output_schema', 'risk_level', 'required_permissions', 'timeout', 'capabilities', 'verification_strategy']) &&
-    member(value.tool_id, TOOL_IDS) && text(value.name, 200) && text(value.description, 4000) && objectJson(value.input_schema) && objectJson(value.output_schema) &&
+  if (!agentObject(value)) return false
+  const properties = ['tool_id', 'name', 'description', 'input_schema', 'output_schema', 'risk_level', 'required_permissions', 'timeout', 'capabilities', 'verification_strategy']
+  if (catalogId(value.tool_id)) {
+    properties.push('category', 'entry', 'unavailable_reason')
+    const spec = extensions[value.tool_id]
+    if (value.name !== spec.name || value.entry !== spec.entry || value.category !== spec.category ||
+        value.risk_level !== spec.risk || value.timeout !== (value.tool_id === 'office.export-pdf' ? 14000 : 10000) || value.verification_strategy !== spec.check ||
+        !isDeepStrictEqual(value.required_permissions, [spec.permission]) || !isDeepStrictEqual(value.capabilities, [value.tool_id]) ||
+        (value.unavailable_reason === null ? spec.entry === 'registered' : !boundedText(value.unavailable_reason, 256))) return false
+    for (const [schema, fields] of [[value.input_schema, spec.inputs], [value.output_schema, spec.outputs]] as const) {
+      if (!agentObject(schema) || schema.additionalProperties !== false || !agentObject(schema.properties) ||
+        !isDeepStrictEqual(Object.keys(schema.properties).sort(), Object.keys(fields).sort())) return false
+    }
+  } else if (!member(value.tool_id, TOOL_IDS)) return false
+  return keys(value, properties) && text(value.name, 200) && text(value.description, 4000) && objectJson(value.input_schema) && objectJson(value.output_schema) &&
     member(value.risk_level, ['LOW', 'MEDIUM', 'HIGH', 'BLOCKED']) && array(value.required_permissions, (item) => text(item, 200), 50) && integer(value.timeout, 1, 120000) &&
     array(value.capabilities, (item) => text(item, 200), 50) && text(value.verification_strategy, 2000) &&
     (value.tool_id !== 'desktop.app.open' || value.risk_level === 'HIGH' && value.timeout === 4000 &&
@@ -490,6 +509,37 @@ function verifiedWrites({ task, steps, executions, authorizations }: TaskDetail)
     isDeepStrictEqual(result.acceptance_condition, final.verification) &&
     isDeepStrictEqual(result.evidence, checks.at(-1)?.evidence) && isDeepStrictEqual(result.checks, located ? undefined : checks)
 }
+function extensionSteps({ task, steps, executions, authorizations }: TaskDetail): boolean {
+  const local = steps.filter(s => extensionId(s.tool_id))
+  const grants = authorizations.filter(a => extensionId(a.tool_id))
+  const attempts = executions.filter(e => extensionId(e.tool_id))
+  if (local.length !== grants.length || local.filter(s => s.execution_id !== null).length !== attempts.length) return false
+  const byStep = new Map(grants.map(item => [item.step_id, item]))
+  const byAttempt = new Map(attempts.map(item => [item.step_id, item]))
+  for (const step of local) {
+    const { tool_id, task_id, step_id, input, verification } = step
+    if (!extensionId(tool_id)) return false
+    const spec = extensions[tool_id]
+    if (task.metadata.agent_mode === 'auto' && (spec.entry !== 'both' || steps.length !== 1)) return false
+    const grant = byStep.get(step_id)
+    if (!grant || grant.authorization_id !== step.authorization_id || grant.tool_id !== tool_id || grant.action !== tool_id ||
+        grant.risk_level !== spec.risk || !isDeepStrictEqual(grant.requested_scope, { task_id, step_id, tool_id, input, verification }) ||
+        (grant.granted_scope === null ? ['CONSUMED', 'GRANTED'].includes(grant.status) :
+          !isDeepStrictEqual(grant.granted_scope, grant.requested_scope))) return false
+    const attempt = byAttempt.get(step_id)
+    if (step.execution_id && (!attempt || attempt.tool_id !== tool_id || attempt.execution_id !== step.execution_id ||
+        grant.status !== 'CONSUMED' && grant.status !== 'EXPIRED')) return false
+    if (task.current_step_id === step_id && task.status === 'COMPLETED') {
+      const result = task.result
+      if (!verification || !attempt?.output || attempt.status !== 'SUCCEEDED' || !attempt.executed || attempt.work_may_continue ||
+          step.status !== 'SUCCEEDED' || grant.status !== 'CONSUMED' || task.recovery_required || task.active_execution_id ||
+          task.active_verification_id || result?.verification_status !== 'VERIFIED' || attempt.output.truncated ||
+          !isDeepStrictEqual(result.acceptance_condition, verification) ||
+          !isDeepStrictEqual(result.evidence, { ...verification, fresh: true, observed: attempt.output })) return false
+    }
+  }
+  return true
+}
 export function validTaskDetail(value: unknown): value is TaskDetail {
   if (!agentObject(value) || !keys(value, ['task', 'steps', 'executions', 'authorizations']) || !task(value.task) ||
       !array(value.steps, step) || !array(value.executions, execution) || !array(value.authorizations, authorization)) return false
@@ -497,7 +547,7 @@ export function validTaskDetail(value: unknown): value is TaskDetail {
   return [...detail.steps, ...detail.executions, ...detail.authorizations].every((item) =>
     item.task_id === detail.task.task_id && (!member(item.tool_id, AUTOMATIC_TOOLS) || detail.task.metadata.agent_mode === 'auto')) &&
     [detail.steps.map((item) => item.step_id), detail.executions.map((item) => item.execution_id), detail.authorizations.map((item) => item.authorization_id)]
-      .every((ids) => new Set(ids).size === ids.length) && appWindow(detail) && documentOutputs(detail) && plannedSteps(detail) && verifiedWrites(detail)
+      .every((ids) => new Set(ids).size === ids.length) && extensionSteps(detail) && appWindow(detail) && documentOutputs(detail) && plannedSteps(detail) && verifiedWrites(detail)
 }
 export function agentFailure(requestId: string, code: string, message = '任务请求未能完成，请读取当前任务状态后再处理。'): AgentResult<never> {
   return { request_id: requestId, status: 'error', data: null, error: { code, message } }
@@ -520,7 +570,8 @@ export function parseAgentResponse<K extends AgentMethod>(method: K, value: unkn
     }
   } else if (method === 'listAgentAuthorizations') valid = keys(data, ['authorizations']) && array(data.authorizations, authorization) &&
     'task_id' in options && (data.authorizations as ObjectValue[]).every((item) => item.task_id === options.task_id)
-  else if (method === 'listAgentTools') valid = keys(data, ['tools']) && array(data.tools, tool, 20)
+  else if (method === 'listAgentTools') valid = keys(data, ['tools']) && array(data.tools, tool) &&
+    new Set((data.tools as ObjectValue[]).map(item => item.tool_id)).size === data.tools.length
   else valid = validTaskDetail(data) && (!('task_id' in options) || data.task.task_id === options.task_id)
   return valid ? value as unknown as AgentResult<AgentResponseMap[K]> : null
 }

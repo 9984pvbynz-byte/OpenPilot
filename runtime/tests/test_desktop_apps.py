@@ -1,6 +1,8 @@
 """No real launcher, signatures, foreground windows or input in these tests."""
 
 from contextlib import nullcontext
+import ctypes
+from ctypes import wintypes
 from pathlib import PureWindowsPath as WinPath
 import sys
 from types import SimpleNamespace
@@ -52,6 +54,82 @@ def test_title_or_filename_alone_cannot_verify_an_app(monkeypatch):
     assert apps.verify_app("notepad") == {"app_id": "notepad", "pid": 300, "hwnd": 3}
     assert not apps._matches("calculator", launcher, WinPath("CalculatorApp.exe"), "Fake")
     assert apps._matches("calculator", launcher, WinPath("CalculatorApp.exe"), "Microsoft.WindowsCalculator_8wekyb3d8bbwe")
+
+
+@pytest.fixture
+def calculator_frame(monkeypatch):
+    launcher = WinPath(r"C:\Windows\System32\calc.exe")
+    identities = {
+        100: (launcher.parent / "ApplicationFrameHost.exe", ""),
+        200: (WinPath(r"C:\Apps\CalculatorApp.exe"), "Microsoft.WindowsCalculator_8wekyb3d8bbwe"),
+    }
+    windows = Mock()
+    windows.find.return_value = [{"hwnd": 10, "pid": 100, "title": "Calculator"}]
+    windows.describe.return_value = {"pid": 100}
+    monkeypatch.setattr(apps, "_target", lambda app: (windows, launcher))
+    monkeypatch.setattr(apps, "_identity", identities.__getitem__)
+    monkeypatch.setattr(apps, "_trusted_file", Mock(side_effect=AssertionError("Duplicate launch")))
+
+    def frame_class(hwnd, buffer, size):
+        assert hwnd == 10
+        buffer.value = "ApplicationFrameWindow"
+        return len(buffer.value)
+
+    def owner(hwnd, pid):
+        assert hwnd == 20
+        ctypes.cast(pid, ctypes.POINTER(wintypes.DWORD)).contents.value = 200
+        return 1
+
+    user = Mock()
+    user.GetClassNameW.side_effect = frame_class
+    user.FindWindowExW.return_value = 20
+    user.IsWindowVisible.return_value = True
+    user.GetWindowThreadProcessId.side_effect = owner
+    monkeypatch.setattr(apps.c, "WinDLL", lambda name: user, raising=False)
+    return SimpleNamespace(windows=windows, identities=identities, user=user)
+
+
+def test_hosted_calculator_reuses_and_rechecks_the_app_owned_window(calculator_frame):
+    expected = {"app_id": "calculator", "hwnd": 20, "pid": 200}
+    assert apps.open_app("calculator", before_launch=lambda: pytest.fail("Duplicate launch")) == expected
+    assert apps.verify_app("calculator") == expected
+    calculator_frame.user.FindWindowExW.assert_called_with(10, None, "Windows.UI.Core.CoreWindow", None)
+    calculator_frame.user.IsWindowVisible.return_value = False
+    with pytest.raises(DesktopError) as error:
+        apps.verify_app("calculator")
+    assert error.value.code == "APP_NOT_VISIBLE"
+
+
+@pytest.mark.parametrize(("pid", "image", "package"), [
+    (100, r"C:\Temp\ApplicationFrameHost.exe", ""),
+    (200, "CalculatorApp.exe", "UnrelatedPackage"),
+    (200, "Other.exe", "Microsoft.WindowsCalculator_8wekyb3d8bbwe"),
+])
+def test_hosted_calculator_requires_both_process_identities(calculator_frame, pid, image, package):
+    calculator_frame.identities[pid] = (WinPath(image), package)
+    with pytest.raises(DesktopError) as error:
+        apps.verify_app("calculator")
+    assert error.value.code == "APP_NOT_VISIBLE"
+
+
+@pytest.mark.parametrize(("method", "responses"), [
+    ("GetClassNameW", [0]),
+    ("FindWindowExW", [None]),
+    ("FindWindowExW", [20, None]),
+    ("GetWindowThreadProcessId", [OSError()]),
+])
+def test_hosted_calculator_requires_readable_stable_content(calculator_frame, method, responses):
+    getattr(calculator_frame.user, method).side_effect = responses
+    with pytest.raises(DesktopError) as error:
+        apps.verify_app("calculator")
+    assert error.value.code == "APP_NOT_VISIBLE"
+
+
+def test_hosted_calculator_rechecks_frame_owner(calculator_frame):
+    calculator_frame.windows.describe.return_value = {"pid": 101}
+    with pytest.raises(DesktopError) as error:
+        apps.verify_app("calculator")
+    assert error.value.code == "APP_NOT_VISIBLE"
 
 
 def test_dingtalk_needs_matching_location_and_publisher(monkeypatch):

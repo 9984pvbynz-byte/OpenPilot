@@ -238,7 +238,7 @@ class GenerationRequest(StrictModel):
     max_output_tokens: Annotated[int, Field(ge=1, le=131_072)] = 1024
     timeout_ms: Annotated[int, Field(ge=100, le=120_000)] = 30_000
     required_capabilities: Annotated[list[CapabilityName], Field(max_length=5)] = Field(default_factory=lambda: ["text_generation"])
-    tools: Annotated[list[dict[str, Any]], Field(max_length=32)] | None = None
+    tools: list[dict[str, Any]] | None = None
     output_schema: dict[str, Any] | None = None
 
     @model_validator(mode="after")

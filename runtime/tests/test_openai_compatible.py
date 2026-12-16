@@ -113,9 +113,11 @@ def test_keyless_local_endpoint_and_alias_snapshot_response_are_allowed():
         assert "Authorization" not in requests[0]["headers"]
 
 
-def test_function_tools_are_serialized_parsed_and_never_executed():
-    tools = [{"type": "function", "function": {"name": "read_status", "description": "A declaration only",
-        "parameters": {"type": "object", "properties": {}, "additionalProperties": False}, "strict": True}}]
+@pytest.mark.parametrize("extra_tools", [0, 255])
+def test_function_tools_are_serialized_parsed_and_never_executed(extra_tools):
+    tools = [{"type": "function", "function": {"name": f"fixture_{i}"}} for i in range(extra_tools)]
+    tools.append({"type": "function", "function": {"name": "read_status", "description": "A declaration only",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False}, "strict": True}})
     body = completion(None)
     body["choices"][0]["finish_reason"] = "tool_calls"
     body["choices"][0]["message"]["tool_calls"] = [{"id": "call_1", "type": "function", "function": {

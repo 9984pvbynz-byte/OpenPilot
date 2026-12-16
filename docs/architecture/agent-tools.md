@@ -1,8 +1,10 @@
 # Agent Tool Contract
 
-工具定义与执行器位于 `agent/tools.py`、`agent/tool_executor.py`。调用链为 ExecutionController → ToolExecutor → 现有 DesktopWorker → 原 UIA COM 专用线程。Agent 不直接访问原生 UIA，不通过第二次 HTTP 请求转发本地工具，也不创建替代 COM 线程。
+工具定义与执行器位于 `agent/tools.py`、`agent/tool_executor.py`。原生调用链为 ExecutionController → ToolExecutor → DesktopWorker → UIA COM 专用线程。扩展调用链为 ExecutionController → ToolExecutor → Extensions，按共享目录分派到各领域处理器。控件树投影仍调用 DesktopWorker。
 
 ## Registry
+
+原生工具继续使用下表中的 DesktopWorker 操作。扩展定义通过同一个 ToolRegistry 提供，按[工具目录协议](../api/agent-v1.md)附带分组、调用入口与不可用原因。扩展操作在独立的有界执行通道运行，涉及 UIA 的观察仍经过 DesktopWorker。只有显式绑定处理器的 ID 可调度。工具目录与规划器可选动作分别校验，目录数量不构成授权。
 
 每个 ToolDefinition 包含 `tool_id`、`name`、`description`、`input_schema`、`output_schema`、`risk_level`、`required_permissions`、`timeout`、`capabilities`、`verification_strategy`。当前是固定白名单，不接受 Renderer 注册任意 Python 函数或加载代码。
 
@@ -20,7 +22,7 @@
 
 `set-value` 延续原 API 命名，不提供 `set_value` 别名。Invoke 和 SetValue 不能仅凭控件类型推断业务后果，统一按 HIGH 处理，按[授权策略](agent-authorization.md)确认或授予任务内权限。MEDIUM、BLOCKED 是风险契约预留值，当前没有对应已注册工具。
 
-输入 Schema 使用 Pydantic 模型，去掉由控制器生成的 `request_id`。未知字段、调用方提供 request_id、非法类型和超长输入均拒绝。`timeout` 定义值为 4000 毫秒；一般输入 `timeout_ms` 范围 50–10000，默认 4000。SetValue 文本最长 1024 字符；控件动作以 HWND、PID 和 Runtime ID 定位，禁止按名称猜测或自动退化为坐标、键盘操作。
+输入 Schema 使用 Pydantic 模型，去掉由控制器生成的 `request_id`。未知字段、调用方提供 request_id、非法类型和超长输入均拒绝。原生工具 `timeout` 定义值为 4000 毫秒，一般输入 `timeout_ms` 范围 50–10000，默认 4000。扩展工具使用固定预算 10000 毫秒，Office 转 PDF 使用 14000 毫秒。SetValue 文本最长 1024 字符。控件动作以 HWND、PID 和 Runtime ID 定位，禁止按名称猜测或自动退化为坐标、键盘操作。
 
 [单应用启动](../api/agent-v1.md#单应用启动)由 Runtime 根据完整目标匹配，只接受固定的 `app_id`（`dingtalk`、`notepad`、`calculator`）和固定的 `timeout_ms: 4000`。已有可见窗口就复用，否则在启动前再检查任务、授权、输入和时限。核验仅证明同一窗口可见，不保证置顶、登录成功或业务已就绪。没有任意路径或命令入口。
 

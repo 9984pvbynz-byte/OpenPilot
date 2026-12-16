@@ -176,17 +176,53 @@ def _target(app_id: str) -> tuple[_Win32Windows, PureWindowsPath]:
     raise DesktopError("APP_NOT_AVAILABLE", 404, "No trusted installation was found.")
 
 
+def _frame_content(frame: int) -> tuple[int, int] | None:
+    """Read the visible CoreWindow directly parented by a Windows application frame."""
+    user = c.WinDLL("user32")
+    get_class = _bind(user, "GetClassNameW", (w.HWND, w.LPWSTR, c.c_int), c.c_int)
+    name = c.create_unicode_buffer(256)
+    if not get_class(frame, name, len(name)) or name.value != "ApplicationFrameWindow":
+        return None
+    find = _bind(user, "FindWindowExW", (w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR), w.HWND)
+    visible = _bind(user, "IsWindowVisible", (w.HWND,), w.BOOL)
+    owner = _bind(user, "GetWindowThreadProcessId", (w.HWND, c.POINTER(w.DWORD)), w.DWORD)
+    child = find(frame, None, "Windows.UI.Core.CoreWindow", None)
+    pid = w.DWORD()
+    if not child or not visible(child) or not owner(child, c.byref(pid)) or not pid.value:
+        return None
+    return child, pid.value
+
+
+def _app_window(app_id: str, launcher: PureWindowsPath, hwnd: int, pid: int) -> tuple[int, int] | None:
+    image, package = _identity(pid)
+    if _matches(app_id, launcher, image, package):
+        return hwnd, pid
+    if app_id != "calculator" or image != launcher.parent / "ApplicationFrameHost.exe":
+        return None
+
+    # A system frame can outlive the application it hosts. Check the child on both
+    # sides of the package lookup and keep its own HWND and PID together.
+    content = _frame_content(hwnd)
+    if content is None:
+        return None
+    child_image, child_package = _identity(content[1])
+    if (child_image.name.lower(), child_package) != _PACKAGED[app_id]:
+        return None
+    return content if _frame_content(hwnd) == content else None
+
+
 def _visible(app_id: str, windows: _Win32Windows, launcher: PureWindowsPath) -> dict | None:
     for window in windows.find(None, exact=False, limit=sys.maxsize):
         hwnd, pid = window["hwnd"], window["pid"]
         try:
-            if not _matches(app_id, launcher, *_identity(pid)):
-                continue
+            target = _app_window(app_id, launcher, hwnd, pid)
         except OSError:
+            continue
+        if target is None:
             continue
         current = windows.describe(hwnd)
         if current and current["pid"] == pid:
-            return {"app_id": app_id, "hwnd": hwnd, "pid": pid}
+            return {"app_id": app_id, "hwnd": target[0], "pid": target[1]}
     return None
 
 

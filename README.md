@@ -6,9 +6,11 @@ Phase 2.0 已加入独立模型渠道基础层：配置与路由持久化到 SQL
 
 两种模式共用 Phase 2.0 的任务、事件、工具和授权机制，支持暂停、继续、取消及重启恢复检查。详见[阶段交付与实测](docs/development/phase-2.0-agent-core.md)、[Agent API](docs/api/agent-v1.md)与[状态机](docs/architecture/task-state-machine.md)。
 
+**桌面工具 → 工具目录** 可查看 12 类共 107 项注册工具，按本机环境显示可用性。98 项扩展支持手动准备步骤，其中 16 项还可在自动模式按完整目标本地调用，例如「查看系统信息」「统计文本字数：OpenPilot」。其余扩展由用户选择。文件工具使用 `%LOCALAPPDATA%\OpenPilot\workspace`，写入产物后可独立核对。[工具清单与调用范围](docs/development/agent-tool-roadmap.md)
+
 **运行任务时能继续用电脑吗？** 默认使用本机当前桌面。自动规划期间或打开应用、填表、触发按钮前，检测到你操作键鼠（包括滚轮）时可能暂停。停下输入后点「继续执行」；手动模式点「继续任务」，核对目标后再执行。完全访问也会让路。已发出的操作无法撤回，应用仍可能弹窗或切换焦点。只读比对和阅读计划确定后通常可以继续用电脑，请保持目标窗口可见。详见[桌面输入让路](docs/api/agent-v1.md#桌面输入让路)。
 
-**独立桌面暂缓。** 识别到「在独立桌面打开钉钉」「不要影响我操作」等隔离要求时，任务直接停止，不会改用当前桌面。识别依赖固定措辞，不能保证理解所有说法。[子会话试验](#独立桌面试验windows-x64)尚未通过 Windows 登录，[独立浏览器](scripts/desktop-bench/isolated-browser/README.md)仅完成离线验证；两者均未接入 Agent。
+**独立桌面暂缓。** 识别到「在独立桌面打开钉钉」「不要影响我操作」等隔离要求时，任务直接停止，不会改用当前桌面。识别依赖固定措辞，不能保证理解所有说法。[子会话试验](#独立桌面试验windows-x64)尚未通过 Windows 登录。浏览器工具单独使用任务级无头 Edge 会话。
 
 ## 开发与学习交接
 
@@ -23,11 +25,13 @@ Phase 2.0 已加入独立模型渠道基础层：配置与路由持久化到 SQL
 ```powershell
 npm.cmd ci
 py -3.12 -m venv runtime/.venv
-& './runtime/.venv/Scripts/python.exe' -m pip install -e './runtime[dev]'
+& './runtime/.venv/Scripts/python.exe' -m pip install -e './runtime[dev,tools]'
 npm.cmd run dev
 ```
 
 如果没有 `py`，把第二行换成已安装的完整 Python 命令，例如 `python3.12 -m venv runtime/.venv`。如果 `python` 由其他应用提供且没有 pip，请选用独立的 CPython。默认使用 `runtime/.venv/Scripts/python.exe`；也可将 `OPENPILOT_PYTHON` 设为已安装 Runtime 依赖的 Python **绝对路径**。首次启动时 Electron 可能下载对应版本的运行时。
+
+`tools` 安装文档、图像、WinRT OCR 和浏览器适配依赖。浏览器使用系统 Microsoft Edge，OCR 需要 Windows OCR 语言包，Office 转 PDF 需要标准位置安装的 LibreOffice。只安装 `[dev]` 也能启动，目录会标注缺失项。
 
 应用自动启动 Python Runtime。在侧栏打开「设置 → 常规」，展开底部的「连接详情」，查看「本机服务：已连接」「健康检查：正常」和启动消息 `runtime.ready`。连接失败会直接显示提示，开发终端可查看日志。
 

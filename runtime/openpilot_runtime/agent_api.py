@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from pathlib import Path
 from collections.abc import Callable
 from threading import Lock, Thread
 from typing import Annotated, Any, Literal
@@ -117,7 +118,9 @@ class AgentApi:
                     core = NativeAgentCore()
                 elif engine != "python":
                     raise AgentError("AGENT_CORE_UNAVAILABLE", "Use python or rust for the Agent Core.", 503)
-                self._controller = ExecutionController(AgentStore(self._store()), ToolExecutor(self._desktop_worker),
+                storage = self._store()
+                executor = ToolExecutor(self._desktop_worker, workspace=Path(storage.path).parent / "workspace")
+                self._controller = ExecutionController(AgentStore(storage), executor,
                                                        planner=self._planner, core=core, activity=self._desktop_worker.activity)
                 LOGGER.info("Agent decision engine=%s", engine)
             return self._controller

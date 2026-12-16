@@ -59,7 +59,7 @@ class FakeWorker:
 
 def test_registry_defines_only_reviewed_tools_and_detaches_contracts():
     registry = ToolRegistry()
-    definitions = registry.list_definitions()
+    definitions = [item for item in registry.list_definitions() if "entry" not in item]
     assert [item["tool_id"] for item in definitions] == [LIST, INSPECT, CAPABILITIES, INVOKE, SET_VALUE, COMPARE, READ_TEXT, QUOTE_TEXT, OPEN_APP]
     for definition in definitions:
         assert "request_id" not in definition["input_schema"]["properties"]

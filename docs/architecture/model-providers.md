@@ -47,6 +47,8 @@ flowchart LR
 
 渠道能力另存于 `model_capabilities`。API 省略时五个布尔默认全为 `false`，新建表单预选文本与 JSON，`source: user` 表示用户声明。Router 同时检查适配器实现能力与渠道声明；两者都满足才允许相应请求。实现状态、用户声明、本次调用结果三者分别表达，互不替代。
 
+`GenerationRequest.tools` 按序列化大小管理容量，工具定义数量随请求变化。工具定义与 `output_schema` 共用 128 KiB 的 ASCII JSON 预算。兼容适配器逐项校验函数定义与名称唯一性。
+
 兼容适配器提交工具定义，校验并规范化返回的工具调用建议，但不执行工具。指定结构化输出时会发送 `json_schema` 请求格式，并对返回文本检查 JSON 对象解析；当前没有完整的本地 JSON Schema 验证，不能把可解析对象当成所有业务约束均已满足。
 
 ## 渠道模型与路由

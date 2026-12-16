@@ -32,6 +32,21 @@ export const VERIFICATION_LABELS = { VERIFIED: '结果已验证', FAILED: '明�
 
 export function agentErrorLabel(code: unknown): string | null {
   switch (code) {
+    case 'TOOL_UNAVAILABLE': return '工具尚未接入或运行环境缺失，请查看工具目录。';
+    case 'INPUT_TARGET_MISMATCH': return '窗口、鼠标落点或编辑框焦点不匹配，请重新确认目标。';
+    case 'WINDOW_EFFECT_UNCONFIRMED': return '未能确认目标窗口达到指定状态。';
+    case 'OCR_LANGUAGE_UNAVAILABLE': return '指定 OCR 语言不可用，请使用 auto 或已安装的语言包。';
+    case 'TOOL_DATA_INVALID': return '无法处理这些数据，请检查文件格式、内容和参数范围。';
+    case 'TOOL_OUTPUT_UNCONFIRMED': return '复核时输出有变化或内容不完整，请缩小范围后重新核查。';
+    case 'CONDITION_MISMATCH': return '核对结果与给定条件不一致。';
+    case 'WORKSPACE_PATH_INVALID': return '请使用工作区内的相对路径，避开链接和保留名称。';
+    case 'WORKSPACE_NOT_FOUND': return '工作区内找不到指定文件或父目录。';
+    case 'WORKSPACE_ALREADY_EXISTS': return '目标已经存在，请选择新名称。';
+    case 'WORKSPACE_TYPE_INVALID': return '文件扩展名与工具支持的格式不符。';
+    case 'WORKSPACE_FILE_TOO_LARGE': return '文件大小超出当前处理范围。';
+    case 'BROWSER_TAB_EXPIRED': case 'BROWSER_SESSION_EXPIRED': return '浏览器会话或标签页已失效，请在同一任务中新建标签页。';
+    case 'BROWSER_REQUEST_FAILED': return '无法确认浏览器操作结果，请检查标签页和页面元素。';
+    case 'BROWSER_URL_INVALID': return '请输入不含登录凭据的 HTTPS 网址。';
     case 'AUTO_TASK_MANAGED': return '这个任务由自动模式管理，请返回任务查看进度。';
     case 'DESKTOP_IN_USE': return '检测到你正在使用电脑。';
     case 'DESKTOP_INPUT_UNAVAILABLE': return '无法确认鼠标和键盘的使用状态。';

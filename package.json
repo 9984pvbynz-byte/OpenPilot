@@ -10,7 +10,7 @@
     "build": "npm run check && electron-vite build",
     "check": "tsc --noEmit",
     "start": "electron .",
-    "test": "vitest run",
+    "test": "vitest run --exclude **/.venv/**",
     "test:desktop": "npm run build && node scripts/smoke-desktop.mjs",
     "test:uia": "npm run build && node scripts/smoke-desktop.mjs --uia",
     "test:control": "npm run build && node scripts/smoke-desktop.mjs --control",

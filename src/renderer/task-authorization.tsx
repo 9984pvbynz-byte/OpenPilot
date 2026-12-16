@@ -1,6 +1,7 @@
 import type { AgentExecution, JsonObject, JsonValue } from '../shared/agent-contract';
 import { useAgentSession } from './agent-session';
 import { appName, TOOL_NAMES } from './task-status';
+import { extensionId, extensions } from '../shared/tool-catalog';
 
 function asObject(value: JsonValue | undefined) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
@@ -37,7 +38,8 @@ export function TaskAuthorizationRequests() {
   return <div data-testid="task-authorizations">{requests.map((item) => {
     const input = asObject(item.requested_scope.input);
     const opening = item.tool_id === 'desktop.app.open';
-    const target = opening ? appName(input?.app_id) : targetLabel(detail.executions, input);
+    const extension = extensionId(item.tool_id) ? extensions[item.tool_id] : null;
+    const target = extension ? JSON.stringify(input, null, 2) : opening ? appName(input?.app_id) : targetLabel(detail.executions, input);
     const expired = Date.parse(item.expires_at) <= Date.now();
     const disabled = !agent.connected || agent.busy || task.recovery_required || expired || task.cancel_requested ||
       (automatic && task.status !== 'AWAITING_CONFIRMATION');
@@ -50,7 +52,11 @@ export function TaskAuthorizationRequests() {
         <p>将在当前桌面查找或启动应用，可能切换前台窗口。</p>
       </> : <>
         <strong>{TOOL_NAMES[item.tool_id]}</strong>
-        {target && <p data-testid="authorization-target"><bdi>{target}</bdi></p>}
+        {extension ? <>
+          {extension.permission === 'desktop.input' && <p>将激活下方指定的窗口并发送一次输入。</p>}
+          <p>本次参数和输出会保留在本机任务记录中。</p>
+          <pre data-testid="authorization-target">{target}</pre>
+        </> : target && <p data-testid="authorization-target"><bdi>{target}</bdi></p>}
       </>}
       {item.tool_id === 'desktop.control.set-value' && typeof input?.value === 'string' && <>
         <p>以下内容将替换原有的全部文本：</p>

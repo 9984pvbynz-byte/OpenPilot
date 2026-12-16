@@ -1,0 +1,44 @@
+.desktop-tabs { display: flex; gap: 6px; margin-bottom: 24px; }
+.desktop-tabs button, .prepare-tool { border-radius: 9px; padding: 8px 14px; }
+.desktop-tabs button { color: var(--muted); }
+.desktop-tabs button[aria-pressed=true] { background: var(--tint); color: var(--accent); }
+.desktop-tabs button:hover, .catalog-row:hover { background: var(--hover); }
+.tool-catalog { overflow-wrap: anywhere; }
+.tool-catalog h2 { margin: 0; font-size: 23px; font-weight: 600; }
+.tool-catalog p, .tool-catalog small, .catalog-filters label { color: var(--muted); font-size: 13px; }
+.tool-catalog p { margin: 7px 0 14px; }
+.catalog-filters { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 20px 0; }
+.catalog-filters input[type=search] { flex: 1; min-width: min(100%, 220px); }
+.tool-catalog :is(input:not([type=checkbox]), select, textarea) {
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: white;
+  min-width: 0;
+}
+.catalog-row {
+  width: 100%;
+  text-align: left;
+  display: grid;
+  align-items: center;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) 20% 26% 16px;
+  padding: 13px 12px;
+  border-top: 1px solid var(--line);
+}
+.catalog-row span:first-child { font-weight: 550; }
+.catalog-row small { display: block; font: 12px/1.65 Consolas, monospace; }
+.catalog-row span + span { font-size: 13px; color: var(--muted); }
+.catalog-row span[data-disabled=false] { color: var(--accent); text-align: right; }
+.catalog-row span[data-disabled=true] { text-align: right; }
+.catalog-detail { padding: 14px 18px; border-radius: 12px; margin: 0 0 12px; background: var(--rail); }
+.catalog-detail summary { cursor: pointer; margin-top: 12px; color: var(--muted); font-size: 13px; }
+.catalog-detail pre, .thread-readback pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 12px; }
+.tool-fields label { display: grid; gap: 6px; align-content: start; font-size: 13px; }
+.tool-fields textarea { resize: vertical; }
+.prepare-tool { background: var(--accent); color: white; }
+@media (max-width: 620px) {
+  .catalog-row { grid-template-columns: minmax(0, 1fr) 100px 12px; padding-inline: 4px; }
+  .catalog-row span:nth-child(2) { display: none; }
+}

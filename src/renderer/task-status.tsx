@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { extensionId, extensionNames } from '../shared/tool-catalog';
 import type { AgentAuthorization, AgentStep, AgentTask, AgentToolId, JsonObject, JsonValue, OpenAppId } from '../shared/agent-contract';
 import { OPEN_APP_IDS, TEXT_LIMITS } from '../shared/agent-contract';
 import type { DesktopVerificationStatus } from '../shared/desktop-contract';
@@ -11,6 +12,7 @@ export function VerificationBadge({ status }: { status: DesktopVerificationStatu
 }
 
 export const TOOL_NAMES: Record<AgentToolId, string> = {
+  ...extensionNames,
   'desktop.app.open': '打开应用',
   'desktop.windows.list': '查看窗口',
   'desktop.inspect': '查看窗口控件',
@@ -156,6 +158,7 @@ export function taskMessage(task: AgentTask, step?: AgentStep, authorization?: A
   if (task.status === 'FAILED') return agentErrorLabel(task.error?.code) ??
     (task.result?.verification_status === 'FAILED' ? '实际结果与预期不一致。' : '这一步没有成功，请查看任务详情。');
   if (task.status === 'COMPLETED') {
+    if (step && extensionId(step.tool_id)) return '已独立核对「' + TOOL_NAMES[step.tool_id] + '」的结果。';
     if (step?.tool_id === 'desktop.app.open') {
       const result = task.result;
       const evidence = result?.evidence;
@@ -188,6 +191,9 @@ export function taskMessage(task: AgentTask, step?: AgentStep, authorization?: A
     if (task.status === 'CREATED' || task.status === 'PLANNING') return '正在规划下一步…';
     return TASK_LABELS[task.status];
   }
+  if (task.status === 'VERIFYING' && step && extensionId(step.tool_id)) return step.verification
+    ? '已取得工具输出。可以独立核对这一步，或继续添加工具。'
+    : '已返回操作记录，请添加读取步骤核对实际结果。';
   if (task.status === 'VERIFYING') return step?.verification
     ? '操作已执行，请重新读取控件，核对结果。'
     : '这一步已执行，尚未指定验证条件。可以继续添加步骤。';

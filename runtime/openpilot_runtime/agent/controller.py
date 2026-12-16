@@ -9,6 +9,7 @@ from ..desktop_activity import DesktopActivity, PAUSE_REASONS
 from ..desktop_apps import resolve_open_goal
 from ..windows_uia import DesktopError
 from .authorization import expired, make_authorization, validate_grant
+from .catalog import EXTENSIONS, local_goal
 from .contracts import AgentError, FieldIntent, ObservationPlan, Task, TaskStep, ToolExecution, canonical_id, timestamp
 from .decisions import AgentCore
 from .desktop_route import requires_isolation
@@ -21,11 +22,12 @@ from .state_machine import TERMINAL
 from .storage import AgentStore, encode
 from .tools import AUTO_READS, CAPABILITIES, COMPARE, INSPECT, INVOKE, LIST, OPEN_APP, QUOTE_TEXT, READ_TEXT, SET_VALUE
 from .working_memory import check_plan, mismatch
+from .window_actions import FOREGROUND
 
 MAX_HISTORY_BYTES = 1_048_576
 MAX_EXECUTION_RESULT_BYTES = 1_048_576
 _DISPATCH_STATES = ("PLANNING", "AWAITING_CONFIRMATION", "EXECUTING")
-_FOREGROUND = (INVOKE, SET_VALUE, OPEN_APP)
+_FOREGROUND = (INVOKE, SET_VALUE, OPEN_APP, *FOREGROUND)
 _ISOLATION_ERROR = "This task requires an independent desktop. No action was taken on the current desktop."
 
 
@@ -242,6 +244,9 @@ class ExecutionController:
         if tool_id == OPEN_APP and (expected_version is None or verification is not None
                                     or field_plan is not None or observation_plan is not None):
             raise AgentError("TOOL_BLOCKED", "Only an explicit application goal can open an app.", 403)
+        if isinstance(tool_id, str) and tool_id in EXTENSIONS and (
+                verification is not None or field_plan is not None or observation_plan is not None):
+            raise AgentError("TOOL_BLOCKED", "Extensions bind their own output checks.", 403)
         inputs = self.executor.validate(tool_id, input)
         condition = self.executor.normalize_verification(tool_id, inputs, verification)
         risk = self.executor.risk_level(tool_id)
@@ -265,7 +270,10 @@ class ExecutionController:
                     detail[k].documents != planned_from[k].documents for k in ("steps", "executions", "authorizations")
                 )):
                     raise AgentError("PLANNER_HISTORY_CHANGED", "Task history changed during planning.")
-                if tool_id == OPEN_APP:
+                if tool_id in EXTENSIONS:
+                    if detail["steps"] or local_goal(task["goal"]) != (tool_id, inputs):
+                        raise AgentError("TOOL_BLOCKED", "A matching standalone local goal is required.", 403)
+                elif tool_id == OPEN_APP:
                     if detail["steps"] or resolve_open_goal(task["goal"]) != inputs["app_id"]:
                         raise AgentError("TOOL_BLOCKED", "The goal must name exactly one supported app.", 403)
                 else:
@@ -447,6 +455,12 @@ class ExecutionController:
             self.executor.validate(step["tool_id"], step["input"])
             authorization = self.store.read(db, "authorizations", step["authorization_id"])
             validate_grant(authorization, step)
+            if step["tool_id"] in EXTENSIONS:
+                if (authorization["risk_level"] != self.executor.risk_level(step["tool_id"])
+                        or step["verification"] != self.executor.normalize_verification(step["tool_id"], step["input"])
+                        or automatic(task) and local_goal(task["goal"]) != (step["tool_id"], step["input"])):
+                    raise AgentError("TOOL_BLOCKED", "The local tool or its scope has changed.", 403)
+                dispatch_options["task_id"] = task_id
             if requires_isolation(task["goal"]):
                 raise AgentError("DESKTOP_ISOLATION_UNAVAILABLE", _ISOLATION_ERROR, 409)
             if step["tool_id"] == OPEN_APP and (
@@ -512,7 +526,7 @@ class ExecutionController:
                 if expired(grant):
                     outcome = {"status": "FAILED", "executed": False, "verification_status": "FAILED", "error": {"code": "AUTHORIZATION_EXPIRED", "message": "The single-operation grant expired before native admission."}, "work_may_continue": False}
                 else:
-                    if step["tool_id"] == OPEN_APP:
+                    if step["tool_id"] == OPEN_APP or step["tool_id"] in EXTENSIONS:
                         dispatch_options["launch_guard"] = lambda: self._check_launch(task_id, request_id, grant)
                     outcome = self.executor.execute(step["tool_id"], step["input"], request_id,
                                                     on_submitted=release_dispatch, **dispatch_options)
@@ -702,7 +716,7 @@ class ExecutionController:
                 return {"verification_status": "FAILED", "error": write_attempt["error"] or {
                     "code": "TOOL_FAILED", "message": "The field replacement did not succeed."}}
         options = {}
-        if step["tool_id"] in (COMPARE, QUOTE_TEXT, OPEN_APP):
+        if step["tool_id"] in (COMPARE, QUOTE_TEXT, OPEN_APP) or step["tool_id"] in EXTENSIONS:
             options["baseline"] = next((item["output"] for item in detail["executions"]
                                         if item["execution_id"] == step["execution_id"]
                                         and item["status"] == "SUCCEEDED" and not item["work_may_continue"]), None)
@@ -934,6 +948,8 @@ class ExecutionController:
         with self._dispatch_lock:
             self._closed = True
             self.loop.close()
+            if hasattr(self.executor, "extensions"):
+                self.executor.extensions.close()
             self.observations.clear()
             with self._activity_lock:
                 active = bool(self._active_requests)

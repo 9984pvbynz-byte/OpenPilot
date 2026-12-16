@@ -83,6 +83,9 @@ class ToolDefinition(Contract):
     timeout: int
     capabilities: list[str]
     verification_strategy: str
+    category: str | None = None
+    entry: Literal["manual", "both", "registered"] | None = None
+    unavailable_reason: str | None = None
 
 
 class FieldIntent(Contract):
