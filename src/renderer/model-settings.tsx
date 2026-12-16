@@ -77,7 +77,11 @@ function channelLabel(channel: ModelChannel) {
   return channel.display_name + ' · ' + channel.model_id + (channel.enabled ? '' : '（已停用）');
 }
 
-export function ModelSettings() {
+export type EditorState = 'busy' | 'dirty' | 'ready';
+
+export function ModelSettings({ onChanged, onEditorState }: {
+  onChanged: () => void; onEditorState: (state: EditorState) => void;
+}) {
   const bridge = window.openPilot;
   const [channels, setChannels] = useState<ModelChannel[]>([]);
   const [routes, setRoutes] = useState<ModelRouting>();
@@ -131,6 +135,7 @@ export function ModelSettings() {
   useEffect(() => { void run('正在读取本机设置…', () => reload()); }, []);
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(draftFor(selected));
+  useEffect(() => { onEditorState(busy ? 'busy' : dirty ? 'dirty' : 'ready'); }, [busy, dirty, onEditorState]);
   const compatible = draft.provider_id === 'openai-compatible';
   const hasKey = !!selected?.api_key_reference;
   const unknownKey = !!selected && (credential === undefined || (credential && !hasKey));
@@ -157,6 +162,7 @@ export function ModelSettings() {
       const saved = selected
         ? await read(bridge.updateModelChannel({ channel_id: selected.id, changes: config }))
         : await read(bridge.createModelChannel(config));
+      onChanged();
       setChannels(selected ? channels.map((item) => item.id === saved.id ? saved : item) : [...channels, saved]);
       await select(saved);
       return '渠道已保存。' + (!selected ? '需要认证时，请在「密钥与连接」中设置密钥。' : '');
@@ -174,6 +180,7 @@ export function ModelSettings() {
         }
         throw error;
       }
+      onChanged();
       setCredential(undefined); setVerified({}); setModels([]);
       await reload(channel.id, !remove);
       return remove ? '本机密钥已移除。' : '已更新本机密钥，请测试连接。';
@@ -199,6 +206,7 @@ export function ModelSettings() {
   function assign(operation: () => Promise<ModelResult<ModelRouting>>) {
     void run('正在保存模型分配…', async () => {
       setRoutes(await read(operation()));
+      onChanged();
       return '模型分配已保存。';
     });
   }
@@ -292,6 +300,7 @@ export function ModelSettings() {
           : <ConfirmAction text={'确认删除「' + selected.display_name + '」及其本机密钥？'} cancel={() => setConfirm(undefined)}
             accept={() => void run('正在删除渠道…', async () => {
               await read(bridge.deleteModelChannel({ channel_id: selected.id }));
+              onChanged();
               const remaining = channels.filter((channel) => channel.id !== selected.id);
               setChannels(remaining);
               await select(remaining[0]);

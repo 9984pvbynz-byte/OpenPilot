@@ -15,6 +15,10 @@
     "test:uia": "npm run build && node scripts/smoke-desktop.mjs --uia",
     "test:control": "npm run build && node scripts/smoke-desktop.mjs --control",
     "test:agent": "npm run build && node scripts/smoke-desktop.mjs --agent",
+    "test:loop": "npm run build && node scripts/smoke-desktop.mjs --loop",
+    "test:compare": "npm run build && node scripts/smoke-desktop.mjs --compare",
+    "test:compare:live": "npm run build && node scripts/smoke-desktop.mjs --compare-live",
+    "test:agent:live": "runtime\\.venv\\Scripts\\python.exe -B -u scripts/smoke-agent-live.py",
     "test:models": "npm run build && node scripts/smoke-desktop.mjs --models"
   },
   "dependencies": {

@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { agentErrorLabel } from './product-state'
 import type { AgentEvent, AgentMethod, AgentRequestMap, AgentResponseMap, AgentResult, AgentTask, TaskDetail } from '../shared/agent-contract'
 
 /** Reject conflicting or missing sequence entries; HTTP replay remains authoritative. */
@@ -25,6 +26,7 @@ export function useAgentSession(): AgentSession {
   if (!value) throw new Error('Task session is unavailable')
   return value
 }
+
 export function useAgentTasks(connected: boolean): AgentSession {
   const [tasks, setTasks] = useState<AgentTask[]>([])
   const [selectedId, select] = useState<string | null>(null)
@@ -58,20 +60,53 @@ export function useAgentTasks(connected: boolean): AgentSession {
     } catch { setProblem('未能读取任务，请检查 Runtime 连接。') }
   }, [connected, update])
   useEffect(() => { if (connected) void refresh() }, [connected, refresh])
+  const expires = detail?.task.task_id === selectedId && (detail.task.metadata.agent_mode === 'auto' || detail.task.status === 'PAUSED')
+    ? detail.authorizations.find(item => item.step_id === detail.task.current_step_id &&
+      (item.status === 'PENDING' || detail.task.status === 'PAUSED' && item.status === 'GRANTED'))?.expires_at
+    : null
+  useEffect(() => {
+    if (!connected || !selectedId || !expires) return
+    // Runtime owns expiration. Ask once at the deadline and let its events settle the task.
+    const timer = setTimeout(() => {
+      void window.openPilot.listAgentAuthorizations({ task_id: selectedId }).then(result => {
+        if (selected.current === selectedId && result.status !== 'ok') setProblem('未能读取授权状态，请刷新任务。')
+      }, () => { if (selected.current === selectedId) setProblem('未能读取授权状态，请刷新任务。') })
+    }, Math.max(0, Date.parse(expires) - Date.now() + 50))
+    return () => clearTimeout(timer)
+  }, [connected, selectedId, expires])
   useEffect(() => {
     setDetail(null); setEvents([])
     if (!connected || !selectedId) return
     let active = true
     let cursor = 0
     let received: AgentEvent[] = []
+    let detailSequence = 0
+    let reading = false
+    // A burst of planning events needs only one snapshot plus any events received during that read.
+    const syncDetail = async () => {
+      if (!active || reading || cursor <= detailSequence) return
+      reading = true
+      const requested = cursor
+      try {
+        const result = await window.openPilot.getAgentTask({ task_id: selectedId })
+        if (!active) return
+        if (result.status === 'ok') {
+          detailSequence = result.data.task.last_sequence
+          update(result.data)
+        } else setProblem(`${result.error.code}：${result.error.message}`)
+      } catch {
+        if (active) setProblem('任务事件已收到，详情读取失败，请重新读取。')
+      } finally {
+        reading = false
+        if (cursor > requested) void syncDetail()
+      }
+    }
     const stop = window.openPilot.onTaskEvent((event) => {
       if (!active || event.task_id !== selectedId) return
       try {
         received = mergeAgentEvents(received, [event]); cursor = received.at(-1)?.sequence ?? 0
         setEvents(received)
-        void window.openPilot.getAgentTask({ task_id: selectedId }).then((result) => {
-          if (active && result.status === 'ok') update(result.data)
-        }, () => { if (active) setProblem('任务事件已收到，详情读取失败，请重新读取。') })
+        void syncDetail()
       } catch (error) {
         setProblem(error instanceof Error ? error.message : '任务事件需要重新同步。')
         void window.openPilot.subscribeTaskEvents({ task_id: selectedId, after_sequence: cursor })
@@ -80,7 +115,10 @@ export function useAgentTasks(connected: boolean): AgentSession {
     void (async () => {
       const response = await window.openPilot.getAgentTask({ task_id: selectedId })
       if (!active) return
-      if (response.status === 'ok') update(response.data)
+      if (response.status === 'ok') {
+        detailSequence = response.data.task.last_sequence
+        update(response.data)
+      }
       else { setProblem(`${response.error.code}：${response.error.message}`); return }
       // Replay before subscribing; the subscription resumes from the last fetched sequence.
       for (;;) {
@@ -91,6 +129,8 @@ export function useAgentTasks(connected: boolean): AgentSession {
         setEvents(received)
         if (replay.data.events.length < 100) break
       }
+      // The replay can include a confirmation or terminal event missing from the initial snapshot.
+      void syncDetail()
       const subscription = await window.openPilot.subscribeTaskEvents({ task_id: selectedId, after_sequence: cursor })
       if (active && subscription.status !== 'ok') setProblem(`${subscription.error.code}：事件订阅失败。`)
     })().catch(() => { if (active) setProblem('任务同步未能完成，请重新读取任务。') })
@@ -104,7 +144,12 @@ export function useAgentTasks(connected: boolean): AgentSession {
     try {
       const call = window.openPilot[method] as (options: AgentRequestMap[K]) => Promise<AgentResult<AgentResponseMap[K]>>
       const response = await call(options)
-      if (response.status !== 'ok') { setProblem(`${response.error.code}：${response.error.message} 操作不会自动重试。`); await refresh(); return null }
+      if (response.status !== 'ok') {
+        const { code, message } = response.error
+        setProblem(agentErrorLabel(code) ?? `${code}：${message} 操作不会自动重试。`)
+        await refresh()
+        return null
+      }
       const next = response.data as TaskDetail
       if (method === 'createAgentTask') { selected.current = next.task.task_id; select(next.task.task_id) }
       update(next)

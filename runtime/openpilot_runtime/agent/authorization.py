@@ -5,15 +5,31 @@ from uuid import uuid4
 
 from .contracts import AgentError, Authorization, timestamp
 from .storage import fingerprint
+from .tools import INVOKE, OPEN_APP, SET_VALUE
 
 
 def scope_for(step: dict) -> dict:
-    return {key: step[key] for key in ("task_id", "step_id", "tool_id", "input", "verification")}
+    scope = {key: step[key] for key in ("task_id", "step_id", "tool_id", "input", "verification")}
+    if step.get("continue_after_verify"):
+        scope["continue_after_verify"] = True
+    return scope
 
 
-def make_authorization(step: dict, risk: str, *, lifetime_seconds: int = 300) -> dict:
+def make_authorization(step: dict, risk: str, *, task_full_access: bool = False, lifetime_seconds: int = 300) -> dict:
     scope = scope_for(step)
-    return Authorization(authorization_id=str(uuid4()), task_id=step["task_id"], step_id=step["step_id"], tool_id=step["tool_id"], action=step["tool_id"], risk_level=risk, requested_scope=scope, granted_scope=scope if risk == "LOW" else None, status="GRANTED" if risk == "LOW" else "PENDING", created_at=timestamp(), expires_at=(datetime.now(UTC) + timedelta(seconds=lifetime_seconds)).isoformat(), decided_at=timestamp() if risk == "LOW" else None).model_dump(mode="json")
+    granted = risk == "LOW" or (
+        task_full_access and risk == "HIGH" and step["tool_id"] in (INVOKE, SET_VALUE, OPEN_APP)
+        and step["verification"] is not None
+    )
+    now = timestamp()
+    return Authorization(
+        authorization_id=str(uuid4()), task_id=step["task_id"], step_id=step["step_id"],
+        tool_id=step["tool_id"], action=step["tool_id"], risk_level=risk,
+        requested_scope=scope, granted_scope=scope if granted else None,
+        status="GRANTED" if granted else "PENDING", created_at=now,
+        expires_at=(datetime.now(UTC) + timedelta(seconds=lifetime_seconds)).isoformat(),
+        decided_at=now if granted else None,
+    ).model_dump(mode="json")
 
 
 def expired(authorization: dict) -> bool:

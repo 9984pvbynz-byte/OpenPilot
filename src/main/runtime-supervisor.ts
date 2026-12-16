@@ -1,6 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -21,14 +20,14 @@ import {
 
 const START_TIMEOUT = 15_000
 const GRACEFUL_STOP_TIMEOUT = 4_000
-const RECLAIM_TIMEOUT = 2_000
 const VERIFY_STOP_TIMEOUT = 2_000
 
 type RuntimeProcessState = 'not-started' | 'running' | 'exited' | 'unknown'
 
 interface ReclaimResult {
-  tree: 'not-attempted' | 'reported-success' | 'failed' | 'timed-out'
-  treeExitCode: number | null
+  // Retain the diagnostic shape, but never reclaim an entire application tree.
+  tree: 'not-attempted'
+  treeExitCode: null
   launcherSignal: 'not-attempted' | 'sent' | 'failed'
 }
 
@@ -323,8 +322,8 @@ export class RuntimeSupervisor {
       console.info('[runtime] closing bootstrap pipe')
       child.stdin.end()
       if (!(await untilConfirmed(confirmed, GRACEFUL_STOP_TIMEOUT))) {
-        console.warn('[runtime] graceful shutdown deadline reached; checking owned process tree')
-        reclaim = await forceTerminate(child)
+        console.warn('[runtime] graceful shutdown deadline reached; checking owned launcher')
+        reclaim = forceTerminate(child)
         await untilConfirmed(confirmed, VERIFY_STOP_TIMEOUT)
       }
     }
@@ -385,35 +384,11 @@ function isLauncherRunning(child: ChildProcessWithoutNullStreams | undefined): b
   return !!child?.pid && child.exitCode === null && child.signalCode === null
 }
 
-async function forceTerminate(child: ChildProcessWithoutNullStreams): Promise<ReclaimResult> {
+function forceTerminate(child: ChildProcessWithoutNullStreams): ReclaimResult {
   const result: ReclaimResult = { tree: 'not-attempted', treeExitCode: null, launcherSignal: 'not-attempted' }
-  // Once our launcher exits, an announced PID is useful for observation, not safe for sending a kill signal.
-  if (!isLauncherRunning(child)) return result
-  if (process.platform === 'win32') {
-    // A Windows venv launcher can own a separate interpreter. Scope escalation to our child tree.
-    try {
-      const cleanup = spawn(
-        join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'),
-        ['/PID', String(child.pid), '/T', '/F'],
-        { stdio: 'ignore', windowsHide: true, shell: false }
-      )
-      cleanup.on('error', () => {}) // Also handles a late error from killing the helper on timeout.
-      const signal = AbortSignal.timeout(RECLAIM_TIMEOUT)
-      try {
-        const [code] = await once(cleanup, 'exit', { signal })
-        result.treeExitCode = code
-        result.tree = code === 0 ? 'reported-success' : 'failed'
-        if (code === 0) return result
-      } catch {
-        result.tree = signal.aborted ? 'timed-out' : 'failed'
-        cleanup.kill()
-      } finally {
-        cleanup.unref()
-      }
-    } catch {
-      result.tree = 'failed'
-    }
-  }
+  // Descendants may be user applications with unsaved work. Signal only the
+  // owned child handle; the interpreter's announced PID is for observation only.
+  // If a launcher leaves its interpreter alive, finishChild reports a timeout.
   if (isLauncherRunning(child)) {
     try {
       result.launcherSignal = child.kill('SIGKILL') ? 'sent' : 'failed'

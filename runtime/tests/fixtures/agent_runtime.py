@@ -10,7 +10,7 @@ from openpilot_runtime import __main__ as runtime_entry
 from openpilot_runtime.app import create_app
 from openpilot_runtime.desktop_worker import DesktopWorker
 from openpilot_runtime.model_provider import ModelProviderService, ModelStore
-from openpilot_runtime.windows_uia import DesktopError
+from openpilot_runtime.windows_uia import DesktopError, check_precondition
 
 
 class NoCredentials:
@@ -22,6 +22,7 @@ class Desktop:
     def __init__(self):
         self.value = "initial"
         self.calls = 0
+        self.input_stamp = None
 
     def list_windows(self, title, max_windows):
         return {"windows": [self.window()], "truncated": False}
@@ -48,9 +49,20 @@ class Desktop:
                              "SelectionPattern": False, "TogglePattern": False, "ExpandCollapsePattern": False},
                 "pattern_errors": []}
 
-    def set_value(self, target, control, value):
+    def set_value(self, target, control, value, *, precondition=None, input_stamp=None):
+        if precondition is not None:
+            def read_identity():
+                node = self.control(control["runtime_id"])
+                identity = {"name": node["name"], "automation_id": node["automation_id"]}
+                if "window_title" in precondition["field_identity"]:
+                    identity.update(window_title=self.window()["title"], control_type=node["control_type"])
+                return identity
+
+            check_precondition(precondition, {"control": control, "property": "value", "expected": value},
+                               lambda: self.value, read_identity=read_identity)
         if value == "reject":
             raise DesktopError("CONTROL_READ_ONLY", 422, "The fixture is read only.")
+        self.input_stamp = input_stamp
         self.calls += 1
         if value == "block":
             Event().wait()
@@ -63,7 +75,10 @@ class Desktop:
                 "action_performed": True, "work_may_continue": False,
                 "observed": {"property": "value", "value": value}, "diagnostics": []}
 
-    def invoke(self, target, control, verification=None):
+    def invoke(self, target, control, verification=None, *, precondition=None, input_stamp=None):
+        if precondition is not None:
+            check_precondition(precondition, verification, lambda: True if verification["property"] == "is_enabled" else self.value)
+        self.input_stamp = input_stamp
         self.calls += 1
         return {"operation": "invoke", "verification_status": "UNKNOWN", "action_performed": True,
                 "work_may_continue": False, "observed": None, "diagnostics": []}

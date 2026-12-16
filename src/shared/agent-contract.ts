@@ -4,7 +4,13 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | { [key:
 export type JsonObject = { [key: string]: JsonValue }
 export type VerificationStatus = 'VERIFIED' | 'FAILED' | 'UNKNOWN'
 export type RiskLevel = 'LOW' | 'MEDIUM' | 'HIGH' | 'BLOCKED'
-export type AgentToolId = 'desktop.windows.list' | 'desktop.inspect' | 'desktop.control.capabilities' | 'desktop.control.invoke' | 'desktop.control.set-value'
+type ManualToolId = 'desktop.windows.list' | 'desktop.inspect' | 'desktop.control.capabilities' | 'desktop.control.invoke' | 'desktop.control.set-value'
+export const AUTOMATIC_TOOLS = ['desktop.control.compare-values', 'desktop.control.read-text', 'desktop.control.quote-text', 'desktop.app.open'] as const
+export const OPEN_APP_IDS = ['dingtalk', 'notepad', 'calculator'] as const
+export type OpenAppId = typeof OPEN_APP_IDS[number]
+export interface AppWindowVerification { property: 'app_window'; app_id: OpenAppId }
+export type AgentToolId = ManualToolId | typeof AUTOMATIC_TOOLS[number]
+export const TEXT_LIMITS = { document: 65536, chunk: 1024, quote: 256, answer: 512, sources: 2 } as const
 export interface AgentTask {
   task_id: string; goal: string; normalized_goal: string | null; status: TaskStatus; current_step_id: string | null
   created_at: string; updated_at: string; started_at: string | null; completed_at: string | null
@@ -19,8 +25,22 @@ export interface AgentVerification {
   target?: { hwnd: number; pid: number }; control: { runtime_id: number[] }
   property: 'value' | 'is_enabled'; expected: string | boolean
 }
+export interface ComparisonSource {
+  target: { hwnd: number; pid: number }; control: { runtime_id: number[] }; title: string
+}
+export interface ComparisonVerification {
+  property: 'compare_values'; left: ComparisonSource; right: ComparisonSource
+}
+export interface QuoteVerification {
+  property: 'quote_text'; sources: { source: ComparisonSource; digest: string }[]
+  source_index: number; quote_start: number; quote: string
+}
 export interface AgentStep {
-  step_id: string; task_id: string; tool_id: AgentToolId; input: JsonObject; verification: AgentVerification | null
+  step_id: string; task_id: string; tool_id: AgentToolId; input: JsonObject; verification: AgentVerification | ComparisonVerification | QuoteVerification | AppWindowVerification | null
+  field_plan?: { field: string; value: string }[] | null
+  observation_plan?: { kind: 'compare' | 'read' | 'locate'; titles: string[]; control: string | null; start: number | null } | null
+  view_expired?: boolean
+  continue_after_verify?: boolean; verified_evidence?: JsonObject | null
   status: 'PREPARED' | 'EXECUTING' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN' | 'CANCELLED'
   created_at: string; execution_id: string | null; authorization_id: string | null
 }
@@ -47,8 +67,13 @@ export type AgentResult<T> = { request_id: string } & (
 )
 export interface TaskIdentity { task_id: string }
 export interface TaskCommand extends TaskIdentity { command_id: string }
+export interface AgentTaskOptions {
+  mode?: 'manual' | 'auto'
+  access?: 'confirm' | 'full'
+  planner_model?: { channel_id: string; model_id: string; channel_updated_at: string }
+}
 export interface AgentRequestMap {
-  createAgentTask: { command_id: string; goal: string; metadata?: JsonObject }
+  createAgentTask: AgentTaskOptions & { command_id: string; goal: string; metadata?: JsonObject }
   getAgentTask: TaskIdentity
   listAgentTasks: { limit?: number }
   getAgentTaskEvents: TaskIdentity & { after_sequence?: number; limit?: number }
@@ -57,7 +82,7 @@ export interface AgentRequestMap {
   cancelAgentTask: TaskCommand
   verifyAgentTask: TaskCommand
   recoverAgentTask: TaskCommand
-  prepareAgentStep: TaskCommand & { tool_id: AgentToolId; input: JsonObject; verification?: AgentVerification | null }
+  prepareAgentStep: TaskCommand & { tool_id: ManualToolId; input: JsonObject; verification?: AgentVerification | null }
   executeAgentStep: TaskCommand & { step_id: string }
   listAgentAuthorizations: TaskIdentity
   decideAgentAuthorization: TaskCommand & { authorization_id: string; decision: 'grant' | 'deny' }

@@ -6,19 +6,42 @@ import json
 import logging
 import re
 from threading import Lock
+from time import monotonic
 from typing import Any, Callable
 from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError, field_validator, model_validator
 
-from ..desktop_api import Verification
+from ..desktop_api import StrictModel, Verification, validate_control_text
 from ..desktop_worker import DesktopWorker
+from ..text_reading import CHUNK_SIZE
 from ..windows_uia import DesktopError
 from .contracts import AgentError
-from .tools import CAPABILITIES, INVOKE, SET_VALUE, ToolRegistry
+from .tools import CAPABILITIES, COMPARE, INVOKE, OPEN_APP, QUOTE_TEXT, READ_TEXT, SET_VALUE, ToolRegistry
 
 LOGGER = logging.getLogger(__name__)
 _VALIDATION_ID = "00000000-0000-0000-0000-000000000000"
+
+
+class _FieldIdentity(StrictModel):
+    name: str = Field(max_length=256)
+    automation_id: str = Field(max_length=256)
+    window_title: str | None = Field(default=None, min_length=1, max_length=512)
+    control_type: str | None = Field(default=None, min_length=1, max_length=256)
+
+    _valid_text = field_validator("name", "automation_id")(validate_control_text)
+
+    @model_validator(mode="after")
+    def identifiable(self) -> "_FieldIdentity":
+        if not self.name.strip() and not self.automation_id.strip():
+            raise ValueError("A planned field needs an observable identity.")
+        if (self.window_title is None) != (self.control_type is None):
+            raise ValueError("A located field needs both the window title and the control type.")
+        return self
+
+
+class _PlannedWrite(Verification):
+    field_identity: _FieldIdentity
 
 
 @dataclass
@@ -55,7 +78,9 @@ class ToolExecutor:
             if not isinstance(inputs, dict) or "request_id" in inputs:
                 raise ValueError()
             encoded = json.dumps(inputs, ensure_ascii=True, allow_nan=False)
-            if len(encoded) > (16_384 if spec.operation in ("capabilities", "invoke", "set-value") else 4096):
+            # ensure_ascii can use twelve bytes per code point across two titles and the answer.
+            limit = 32_768 if tool_id == QUOTE_TEXT else 4096 if spec.operation in ("list", "inspect") else 16_384
+            if len(encoded) > limit:
                 raise ValueError()
             detached = json.loads(encoded)
             model = spec.request_model.model_validate({**detached, "request_id": _VALIDATION_ID})
@@ -67,18 +92,72 @@ class ToolExecutor:
         return self.registry.get(tool_id).risk_level
 
     def execute(self, tool_id: str, inputs: dict[str, Any], request_id: str, *,
-                on_submitted: Callable[[], None] | None = None) -> dict[str, Any]:
+                on_submitted: Callable[[], None] | None = None,
+                launch_guard: Callable[[], None] | None = None,
+                precondition: dict[str, Any] | None = None, input_stamp: int | None = None) -> dict[str, Any]:
+        return self._dispatch(tool_id, inputs, request_id, on_submitted=on_submitted,
+                              precondition=precondition, input_stamp=input_stamp, launch_guard=launch_guard, readback=False)
+
+    def _dispatch(self, tool_id: str, inputs: dict[str, Any], request_id: str, *,
+                  on_submitted: Callable[[], None] | None, readback: bool,
+                  launch_guard: Callable[[], None] | None = None,
+                  precondition: dict[str, Any] | None = None, input_stamp: int | None = None) -> dict[str, Any]:
         try:
             normalized = self.validate(tool_id, inputs)
             spec = self.registry.spec(tool_id)
+            operation = spec.operation
+            if readback:
+                # Independent verification and recovery must never repeat a launch.
+                if tool_id == OPEN_APP:
+                    operation = "verify-app"
+                elif spec.action:
+                    return _failure("UNSUPPORTED_VERIFICATION", uncertain=True)
             try:
                 if not isinstance(request_id, str) or str(UUID(request_id)) != request_id:
                     raise ValueError()
             except (ValueError, TypeError, AttributeError):
                 raise AgentError("INVALID_REQUEST", "A canonical execution request UUID is required.", 422) from None
             arguments = {key: value for key, value in normalized.items() if key != "timeout_ms"}
+            timeout = normalized["timeout_ms"] / 1000
+            deadline = None
+            if operation == "open-app":
+                if not callable(launch_guard):
+                    return _failure("APP_GUARD_UNAVAILABLE")
+                deadline = monotonic() + timeout
+
+                # Installed only on this in-process job, after strict input validation.
+                # Signature checks and window enumeration may outlive the caller.
+                def before_launch(check_input: Callable[[], None] | None = None) -> None:
+                    launch_guard()
+                    if check_input is not None:
+                        check_input()
+                    if monotonic() >= deadline:
+                        raise DesktopError("APP_LAUNCH_EXPIRED", 409, "The application launch window expired.")
+
+                arguments["before_launch"] = before_launch
+            if spec.action and input_stamp is not None:
+                # Internal, ephemeral marker. Never accepted from the model or stored in tool input.
+                arguments["input_stamp"] = input_stamp
+            if tool_id == QUOTE_TEXT:
+                # Only the independent source and citation enter the native verification path.
+                del arguments["answer"]
+            if precondition is not None:
+                # Only the controller can supply a baseline, never the tool input.
+                # Validate and detach it before releasing the dispatch lock.
+                try:
+                    if tool_id == SET_VALUE and isinstance(precondition, dict) and "field_identity" in precondition:
+                        baseline = _PlannedWrite.model_validate(precondition)
+                        if baseline.property != "value" or baseline.control.model_dump() != arguments["control"]:
+                            return _failure("PRECONDITION_UNAVAILABLE")
+                    else:
+                        baseline = Verification.model_validate(precondition)
+                except ValidationError:
+                    return _failure("PRECONDITION_UNAVAILABLE")
+                if tool_id not in (SET_VALUE, INVOKE) or baseline.property not in ("value", "is_enabled"):
+                    return _failure("PRECONDITION_UNAVAILABLE")
+                arguments["precondition"] = baseline.model_dump(mode="json", exclude_none=True)
             try:
-                future = self.worker.submit(request_id, spec.operation, arguments)
+                future = self.worker.submit(request_id, operation, arguments)
             except DesktopError as error:
                 return _failure(error.code, uncertain=error.uncertain, executed=None if error.uncertain else False,
                                 continuing=error.uncertain)
@@ -91,7 +170,7 @@ class ToolExecutor:
             if on_submitted is not None:
                 on_submitted()
         try:
-            outcome = future.result(timeout=normalized["timeout_ms"] / 1000)
+            outcome = future.result(timeout=timeout if deadline is None else max(0, deadline - monotonic()))
         except TimeoutError:
             if future.done():
                 return self._finished(tool_id, normalized, future)
@@ -142,12 +221,24 @@ class ToolExecutor:
                             continuing=outcome.uncertain)
         try:
             output = self.registry.validate_output(tool_id, outcome)
+            if tool_id == READ_TEXT:
+                start = inputs["start"] or max(1, output["length"] - CHUNK_SIZE + 1)
+                if output["start"] != start or inputs["digest"] not in (None, output["digest"]):
+                    raise AgentError("INVALID_TOOL_RESPONSE", "The segment does not match the selected document.")
+            if tool_id == QUOTE_TEXT:
+                source = inputs["sources"][inputs["source_index"]]["source"]
+                if output["title"] != source["title"] or any(output[k] != inputs[k] for k in ("quote", "quote_start")):
+                    raise AgentError("INVALID_TOOL_RESPONSE", "The quotation does not match the selected document.")
+            if tool_id == COMPARE and any(output[k]["title"] != inputs[k]["title"] for k in ("left", "right")):
+                raise AgentError("INVALID_TOOL_RESPONSE", "The comparison sources differ from the selected windows.")
             if "window" in output and "target" in inputs and "hwnd" in inputs["target"] and any(
                 output["window"][key] != inputs["target"][key] for key in ("hwnd", "pid")
             ):
                 raise AgentError("INVALID_TOOL_RESPONSE", "The returned window differs from the selected target.")
-            action = self.registry.spec(tool_id).action
-            if action:
+            if tool_id == OPEN_APP:
+                if output["app_id"] != inputs["app_id"]:
+                    raise AgentError("INVALID_TOOL_RESPONSE", "The returned application differs from the requested one.")
+            elif self.registry.spec(tool_id).action:
                 if output["operation"] != self.registry.spec(tool_id).operation:
                     raise AgentError("INVALID_TOOL_RESPONSE", "The returned operation differs from the request.")
                 verification = output["verification_status"]
@@ -173,6 +264,23 @@ class ToolExecutor:
 
     def normalize_verification(self, tool_id: str, inputs: dict[str, Any], verification: Any = None) -> dict[str, Any] | None:
         normalized = self.validate(tool_id, inputs)
+        if tool_id == OPEN_APP:
+            condition = {"property": "app_window", "app_id": normalized["app_id"]}
+            if verification is not None and verification != condition:
+                raise AgentError("UNSUPPORTED_VERIFICATION", "The original application is required.", 422)
+            return condition
+        if tool_id == QUOTE_TEXT:
+            condition = {"property": "quote_text", **{key: normalized[key] for key in (
+                "sources", "source_index", "quote_start", "quote"
+            )}}
+            if verification is not None and verification != condition:
+                raise AgentError("UNSUPPORTED_VERIFICATION", "The original quotation and sources are required.", 422)
+            return condition
+        if tool_id == COMPARE:
+            condition = {"property": "compare_values", "left": normalized["left"], "right": normalized["right"]}
+            if verification is not None and verification != condition:
+                raise AgentError("UNSUPPORTED_VERIFICATION", "The comparison must use the original sources.", 422)
+            return condition
         if not self.registry.spec(tool_id).action:
             if verification is not None:
                 raise AgentError("UNSUPPORTED_VERIFICATION", "Independent goal verification applies to action steps.", 422)
@@ -198,7 +306,8 @@ class ToolExecutor:
         except (ValidationError, ValueError, TypeError):
             raise AgentError("UNSUPPORTED_VERIFICATION", "Use an exact complete Value or Enabled condition in the same window.", 422) from None
 
-    def verify(self, step: Any, request_id: str, *, on_submitted: Callable[[], None] | None = None) -> dict[str, Any]:
+    def verify(self, step: Any, request_id: str, *, on_submitted: Callable[[], None] | None = None,
+               baseline: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
             source = step.model_dump() if hasattr(step, "model_dump") else step
             if not isinstance(source, dict):
@@ -212,9 +321,34 @@ class ToolExecutor:
             if on_submitted is not None:
                 on_submitted()
             raise
-        result = self.execute(CAPABILITIES, {"target": condition["target"], "control": condition["control"],
-                                           "timeout_ms": normalized["timeout_ms"]}, request_id, on_submitted=on_submitted)
-        mapper = lambda value: self._readback(value, condition)
+        if tool_id in (COMPARE, QUOTE_TEXT, OPEN_APP):
+            if tool_id == OPEN_APP:
+                try:
+                    baseline = self.registry.validate_output(OPEN_APP, baseline)
+                    if baseline["app_id"] != normalized["app_id"]:
+                        baseline = None
+                except AgentError:
+                    baseline = None
+            if baseline is None:
+                if on_submitted is not None:
+                    on_submitted()
+                missing = {COMPARE: "COMPARISON_UNAVAILABLE", QUOTE_TEXT: "QUOTATION_UNAVAILABLE",
+                           OPEN_APP: "APP_WINDOW_UNCONFIRMED"}
+                return _failure(missing[tool_id], uncertain=True)
+            result = self._dispatch(tool_id, normalized, request_id, on_submitted=on_submitted, readback=True)
+            mapper = lambda value: self._snapshot_readback(value, baseline, condition["property"])
+        else:
+            field_identity = None
+            if tool_id == SET_VALUE and baseline is not None:
+                try:
+                    field_identity = _FieldIdentity.model_validate(baseline).model_dump(exclude_none=True)
+                except ValidationError:
+                    if on_submitted is not None:
+                        on_submitted()
+                    return _failure("VERIFICATION_UNAVAILABLE", uncertain=True)
+            result = self.execute(CAPABILITIES, {"target": condition["target"], "control": condition["control"],
+                                               "timeout_ms": normalized["timeout_ms"]}, request_id, on_submitted=on_submitted)
+            mapper = lambda value: self._readback(value, condition, field_identity)
         if result["work_may_continue"]:
             with self._lock:
                 pending = self._pending.get(request_id)
@@ -223,10 +357,25 @@ class ToolExecutor:
         return mapper(result)
 
     @staticmethod
-    def _readback(result: dict[str, Any], condition: dict[str, Any]) -> dict[str, Any]:
+    def _snapshot_readback(result, baseline, prop):
+        if result["status"] != "SUCCEEDED":
+            return {**result, "status": "UNKNOWN", "verification_status": "UNKNOWN"}
+        if result["output"] != baseline:
+            changed = {"compare_values": "COMPARISON_CHANGED", "quote_text": "TEXT_CHANGED", "app_window": "APP_WINDOW_CHANGED"}
+            return _failure(changed[prop], uncertain=True, executed=True)
+        observed = {key: value for key, value in baseline.items() if key != "digests"}
+        return {**result, "evidence": {"fresh": True, "property": prop, "observed": observed}}
+
+    @staticmethod
+    def _readback(result: dict[str, Any], condition: dict[str, Any], field_identity: dict[str, str] | None = None) -> dict[str, Any]:
         if result["status"] != "SUCCEEDED":
             return {**result, "status": "UNKNOWN", "verification_status": "UNKNOWN"}
         output = result["output"]
+        if field_identity is not None:
+            current = {**output["control"], "window_title": output["window"]["title"]}
+            if (any(current[key] != value for key, value in field_identity.items())
+                    or any(output["window"][key] != condition["target"][key] for key in ("hwnd", "pid"))):
+                return _failure("VERIFICATION_UNAVAILABLE", uncertain=True, executed=True)
         if output["control"]["runtime_id"] != condition["control"]["runtime_id"] or output["is_password"] or (
             condition["property"] == "value" and (output["value_truncated"] or not isinstance(output["current_value"], str))
         ):

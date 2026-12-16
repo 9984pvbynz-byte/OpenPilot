@@ -173,6 +173,10 @@ class ModelApi:
             self._adapter_registered = True
         return self._service
 
+    def planner(self):
+        from .agent.planner import ModelPlanner
+        return ModelPlanner(self.service(), self._worker)
+
     def close(self, *, background: bool = False) -> None:
         self._closed = True
         active = self._worker.close()
@@ -205,7 +209,9 @@ class ModelApi:
         if channel.api_key_reference and secret is None:
             raise ModelProviderError("CREDENTIAL_NOT_FOUND", "The channel credential is missing.")
         if generation is None:
-            return {"models": adapter.list_models(channel, secret, data.timeout_ms)}
+            models = adapter.list_models(channel, secret, data.timeout_ms)
+            service.remember_models(channel, models)
+            return {"models": models}
         result = adapter.generate(channel, generation, secret)
         if not result.text.strip():
             raise ModelProviderError("MODEL_RESPONSE_INVALID", "The model produced no text for the test.")

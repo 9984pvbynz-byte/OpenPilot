@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Callable
 from threading import Lock, Thread
 from typing import Annotated, Any, Literal
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from starlette.responses import JSONResponse
 
 from .agent.contracts import AgentError
+from .agent.planner import PlannerModel
 from .agent_worker import AgentWorker
 from .desktop_worker import DesktopWorker
 from .model_provider.storage import ModelStore
@@ -44,6 +46,9 @@ class CommandRequest(TaskRequest):
 
 class CreateRequest(AgentRequest):
     command_id: UUIDText
+    mode: Literal["manual", "auto"] = "manual"
+    access: Literal["confirm", "full"] = "confirm"
+    planner_model: PlannerModel | None = None
     goal: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -87,8 +92,9 @@ def agent_error(request_id: str, status: int, code: str, message: str = "The Age
 class AgentApi:
     """Share the existing configuration DB. Initialization and all DB I/O are off-loop."""
 
-    def __init__(self, store: Callable[[], ModelStore], desktop_worker: DesktopWorker):
+    def __init__(self, store: Callable[[], ModelStore], desktop_worker: DesktopWorker, *, planner=None):
         self._store = store
+        self._planner = planner
         self._desktop_worker = desktop_worker
         self._controller = None
         self._initialize = Lock()
@@ -103,7 +109,17 @@ class AgentApi:
                 from .agent.controller import ExecutionController
                 from .agent.storage import AgentStore
                 from .agent.tool_executor import ToolExecutor
-                self._controller = ExecutionController(AgentStore(self._store()), ToolExecutor(self._desktop_worker))
+                # One local choice per controller, never a request parameter or DLL path.
+                engine = os.getenv("OPENPILOT_AGENT_CORE", "python")
+                core = None
+                if engine == "rust":
+                    from .agent.native_core import NativeAgentCore
+                    core = NativeAgentCore()
+                elif engine != "python":
+                    raise AgentError("AGENT_CORE_UNAVAILABLE", "Use python or rust for the Agent Core.", 503)
+                self._controller = ExecutionController(AgentStore(self._store()), ToolExecutor(self._desktop_worker),
+                                                       planner=self._planner, core=core, activity=self._desktop_worker.activity)
+                LOGGER.info("Agent decision engine=%s", engine)
             return self._controller
 
     async def call(self, callback: Callable) -> Any:
@@ -157,7 +173,8 @@ class AgentApi:
                 return agent_error(request_id, 500, "AGENT_INTERNAL_ERROR")
 
         actions = (
-            ("tasks/create", CreateRequest, lambda c, d: c.create_task(d.command_id, d.goal, d.metadata)),
+            ("tasks/create", CreateRequest, lambda c, d: c.create_task(
+                d.command_id, d.goal, d.metadata, mode=d.mode, access=d.access, planner_model=d.planner_model)),
             ("tasks/get", TaskRequest, lambda c, d: c.get_task(d.task_id)),
             ("tasks/list", ListRequest, lambda c, d: {"tasks": c.list_tasks(d.limit)}),
             ("tasks/events", EventsRequest, lambda c, d: {"events": c.list_events(d.task_id, d.after_sequence, d.limit)}),

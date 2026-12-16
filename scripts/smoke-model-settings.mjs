@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
+import { waitForMotion } from './smoke-motion.mjs'
 
 // Only the isolated smoke profile talks to this unauthenticated loopback fixture.
 // No model service, credential or desktop task is needed.
@@ -74,13 +75,54 @@ export async function verifyModelSettings({ page, evaluate, eventually, root, ru
     })()`), true, `${id} has the requested option`)
   }
   const capture = async (name) => {
+    await waitForMotion(read)
     const { data } = await page.send('Page.captureScreenshot', { format: 'png' })
     await writeFile(join(root, 'out', `model-settings-${name}.png`), Buffer.from(data, 'base64'))
   }
   const press = async (key, windowsVirtualKeyCode) => {
-    for (const type of ['rawKeyDown', 'keyUp']) {
-      await page.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode })
+    for (const type of [key === 'Enter' ? 'keyDown' : 'rawKeyDown', 'keyUp']) {
+      await page.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode, text: type === 'keyDown' ? '\r' : '' })
     }
+  }
+  const motion = value => page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value }] })
+
+  async function checkComposerMenus(width, height) {
+    const narrow = width === 470
+    await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+    await wait('composer resized', `innerWidth === ${width} && innerHeight === ${height} && document.querySelector('.sidebar').hidden === ${narrow}`)
+    await waitForMotion(read)
+    for (const name of ['access', 'model']) {
+      const trigger = node('task-' + name), panel = node('task-' + name + '-menu')
+      await read(`${trigger}.focus()`)
+      await press('ArrowDown', 40)
+      await wait('checked option focused in ' + name, `${panel}?.querySelector('[aria-checked=true]')?.matches(':focus') &&
+        !!${panel}.querySelector('[aria-checked=false]')`)
+      if (narrow) await press('ArrowUp', 38)
+      else await press('ArrowDown', 40)
+      const target = `${panel}.querySelector('[aria-checked=false]')`
+      await wait('alternate option focused in ' + name, `${target}.matches(':focus-visible')`)
+      await waitForMotion(read)
+      const point = await read(`(() => {
+        const box = ${panel}.getBoundingClientRect(), button = ${trigger}.getBoundingClientRect()
+        const edge = '${name}' === 'model' ? 'right' : 'left'
+        const rect = ${target}.getBoundingClientRect()
+        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2
+        return box.top >= document.querySelector('.composer').getBoundingClientRect().bottom &&
+          Math.abs(box[edge] - button[edge]) <= 4 && box.left >= 0 && box.right <= innerWidth &&
+          box.top >= 0 && box.bottom <= innerHeight && ${target}.contains(document.elementFromPoint(x, y)) &&
+          [${panel}, document.querySelector('.composer'), document.querySelector('#main-content')].every(
+            element => element.scrollWidth <= element.clientWidth + 1) && { x, y }
+      })()`)
+      assert.ok(point, `${name} menu aligned, visible and unobstructed at ${width}px`)
+      await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
+      await wait('option hover in ' + name, `${target}.matches(':hover')`)
+      await capture(name + '-' + width)
+      if (narrow) await press('Escape', 27)
+      else await press('Enter', 13)
+      await wait('focus returns to ' + name, `${trigger}.ariaExpanded === 'false' && ${trigger}.matches(':focus')`)
+    }
+    await wait('alternate pinned with full access', `${node('task-model')}.dataset.modelId === 'demo-alpha' &&
+      ${node('task-access')}.dataset.access === 'full'`)
   }
   const channels = '(await window.openPilot.listModelChannels({})).data.channels'
   const routes = '(await window.openPilot.getModelRouting({})).data'
@@ -92,11 +134,19 @@ export async function verifyModelSettings({ page, evaluate, eventually, root, ru
   assert.equal(await read(`${channels}.length`), 0, 'Only run in a fresh, isolated profile')
   const { server, calls, url } = await modelFixture()
   try {
-    await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] })
+    await page.send('Page.bringToFront')
+    await page.send('Emulation.setFocusEmulationEnabled', { enabled: true })
+    await motion('reduce')
     await click('nav-settings')
+    await click('settings-models')
     await fill('model-name', '本地演示渠道')
     await fill('model-url', url)
     await fill('model-id', 'demo-alpha')
+    await click('settings-general')
+    await click('settings-back')
+    await ready('model-save')
+    assert.equal(await read(`${node('model-id')}.value`), 'demo-alpha', 'Returning keeps unsaved model edits in view')
+    assert.equal(await read(`${channels}.length`), 0, 'Unsaved channel stays local to the editor')
     await click('model-save')
     const id = await wait('channel saved in Runtime', `${channels}[0]?.id`)
     await ready('model-key')
@@ -125,6 +175,31 @@ export async function verifyModelSettings({ page, evaluate, eventually, root, ru
 
     await choose('model-default', id)
     await wait('default route persisted', `${routes}.default_channel_id === '${id}'`)
+    await click('settings-back')
+    await wait('saved model immediately available on home', `${node('task-model')}?.dataset.modelId === 'demo-beta' &&
+      ${node('task-mode')}.dataset.mode === 'auto' && ${node('task-access')}.dataset.access === 'confirm'`)
+    await waitForMotion(read)
+    // Sample on the opening frame: checking only after a settled screenshot would miss motion.
+    assert.ok(await read(`(async () => {
+      ${node('task-access')}.click()
+      await new Promise(requestAnimationFrame)
+      const panel = ${node('task-access-menu')}
+      return matchMedia('(prefers-reduced-motion: reduce)').matches && panel?.getClientRects().length &&
+        !panel.getAnimations({ subtree: true }).some(a => a.effect?.getComputedTiming().duration > 1)
+    })()`), 'Reduced motion opens the permissions menu without animation')
+    await press('Escape', 27)
+    await wait('reduced motion menu dismissed', `${node('task-access')}.ariaExpanded === 'false'`)
+    await motion('no-preference')
+    await read(`${node('goal-input')}.focus()`)
+    await page.send('Input.insertText', { text: '请把今天的会议记录整理成待办清单，按负责人分组。' })
+    await checkComposerMenus(1344, 860)
+    await checkComposerMenus(470, 580)
+    await page.send('Emulation.clearDeviceMetricsOverride')
+    await motion('reduce')
+    await wait('sidebar restored', "!document.querySelector('.sidebar').hidden")
+    console.info('PASS Composer menus: keyboard, hover, alignment, selection and Escape at 1344×860 and 470×580')
+    await click('nav-settings')
+    await click('settings-models')
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1120, deviceScaleFactor: 1, mobile: false })
     await ready('model-default')
     await read(`${node('model-roles')}.querySelector('summary').click()`)
@@ -138,9 +213,8 @@ export async function verifyModelSettings({ page, evaluate, eventually, root, ru
       const box = select.getBoundingClientRect()
       return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
     })()`)
-    await page.send('Emulation.setFocusEmulationEnabled', { enabled: true })
     async function checkPicker(name) {
-      await read('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
+      await waitForMotion(read)
       const point = await centerRole()
       await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
       await wait('hover and focus visible on role selector', `${role}.matches(':hover:focus')`)
@@ -200,7 +274,11 @@ export async function verifyModelSettings({ page, evaluate, eventually, root, ru
     await click('model-delete')
     await click('model-confirm')
     await wait('channel deleted', `${channels}.length === 0`)
-    assert.deepEqual(calls, ['list', ['demo-beta', 'text'], ['demo-beta', 'json'], ['demo-beta', 'json']], 'Only explicit probes contact the fixture')
+    await click('settings-back')
+    await wait('deleted selection drops full access and returns to manual mode', `
+      !${node('task-model')}.disabled && !${node('task-model')}.dataset.modelId &&
+      ${node('task-mode')}.dataset.mode === 'manual' && ${node('task-access')}.dataset.access === 'confirm'`)
+    assert.deepEqual(calls, ['list', ['demo-beta', 'text'], ['demo-beta', 'json'], ['demo-beta', 'json'], 'list'], 'Only explicit probes and model lists contact the fixture')
     assert.equal(await read('(await window.openPilot.listAgentTasks({})).data.tasks.length'), 0)
     console.info('PASS Model settings: authenticated channel CRUD, loopback model list, text + JSON probes, default + role inheritance, keyboard, hover, 470px confirmation, disabled channel and no Agent tasks')
   } finally {

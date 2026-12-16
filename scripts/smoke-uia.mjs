@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execute = promisify(execFile)
@@ -39,7 +40,10 @@ async function readOwnedWindow(name) {
 export async function launchNotepadFixture(directory, eventually, initialValue = '') {
   const existing = Number(await runWindows('$notepads.Count'))
   assert.equal(existing, 0, 'Close existing Notepad windows before running the smoke test; they will not be modified')
-  const name = `OpenPilot-UIA-${randomUUID().slice(0, 8)}.txt`
+  const run = randomUUID()
+  const name = `OpenPilot-UIA-${run.slice(0, 8)}.txt`
+  const traces = fileURLToPath(new URL('../out/notepad-readback/', import.meta.url))
+  let trace
   const file = join(directory, name)
   await writeFile(file, initialValue, { flag: 'wx' })
   const notepad = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'notepad.exe')
@@ -48,18 +52,37 @@ export async function launchNotepadFixture(directory, eventually, initialValue =
   child.unref()
 
   let window
+  const checkFile = async () => assert.ok((await readFile(file)).equals(Buffer.from(initialValue)),
+    'The Notepad fixture changed on disk; preserve the test directory')
   return {
     name,
     initialValue,
+    preserve: false,
     async wait() {
       window = await eventually('unique Notepad fixture window is visible', () => readOwnedWindow(name), fixtureMs)
       return window
     },
+    async assertOwned() {
+      assert.ok(window, 'No owned Notepad window')
+      assert.deepEqual(await readOwnedWindow(name), window, 'Notepad instance or active document changed')
+      await checkFile()
+    },
+    async record(row) {
+      if (!trace) {
+        await mkdir(traces, { recursive: true })
+        trace = join(traces, run + '.jsonl')
+        await writeFile(trace, '', { flag: 'wx' })
+        console.info('Notepad readback trace: ' + trace)
+      }
+      await appendFile(trace, JSON.stringify({ recorded_at: new Date().toISOString(), ...row }) + '\n')
+    },
     async close() {
+      assert.ok(!this.preserve, 'The editor contents could not be confirmed; leaving the test window and directory for inspection')
+      await checkFile()
       // The app activation shim and the process hosting the window can differ.
       // Verify the unique fixture title, HWND, PID and start time before asking it to close.
       window ??= await readOwnedWindow(name)
-      if (!window) return
+      assert.ok(window, 'Could not identify the test window; preserve the test directory')
       const result = await runWindows(`
         $matched = @($notepads | Where-Object {
           $_.Id -eq [int]$env:OPENPILOT_SMOKE_PID -and
@@ -93,17 +116,18 @@ export async function launchNotepadFixture(directory, eventually, initialValue =
           OPENPILOT_SMOKE_START: window.start,
         }) === 'gone'
       }, fixtureMs)
+      await checkFile()
       console.info(`PASS Owned Notepad PID ${window.pid} and HWND ${window.hwnd} exited without force; session recovery records were not modified`)
     },
   }
 }
 
-function editorLike(type, automationId, className) {
+export function editorLike(type, automationId, className) {
   return /^document(?:control)?$/i.test(type) ||
     (/^edit(?:control)?$/i.test(type) && /rich\s*edit|text\s*editor/i.test(`${automationId} ${className}`))
 }
 
-function findEditorPath(node, path = []) {
+export function findEditorPath(node, path = []) {
   if (!node) return undefined
   const ancestry = [...path, node]
   if (editorLike(node.control_type, node.automation_id, node.class_name) && node.bounds.width > 0 && node.bounds.height > 0) {
@@ -203,11 +227,11 @@ export async function verifyNotepadDiscovery({ evaluate, eventually, notepad, ru
   console.info('PASS Missing and incorrect tokens, absent windows, invalid parameters, and depth/node truncation')
   console.info(JSON.stringify({
     request_id: inspected.request_id,
-    window: inspected.data.window,
+    window: identity,
     node_count: inspected.data.node_count,
     truncated: inspected.data.truncated,
-    warnings: inspected.data.warnings,
-    editor_path: path.map(({ children, ...node }) => node),
+    warning_count: inspected.data.warnings.length,
+    editor_path: path.map(({ control_type, runtime_id }) => ({ control_type, runtime_id })),
   }, null, 2))
   await evaluate(`document.querySelector('[data-testid="nav-home"]').click()`)
   assert.equal(await evaluate(`document.body.innerText.includes(${JSON.stringify(fixture.title)})`), false)
@@ -215,5 +239,38 @@ export async function verifyNotepadDiscovery({ evaluate, eventually, notepad, ru
   await eventually('the inspection survives a round trip to the new task page', () => evaluate(
     `document.querySelector('[data-testid="desktop-tree"]')?.parentElement.querySelector('h3').innerText.includes(${JSON.stringify(fixture.title)})`), fixtureMs)
   console.info('PASS Real Notepad inspection stays in desktop tools across navigation')
+  if (process.argv.includes('--uia') && !notepad.initialValue) {
+    await verifyDepthPreference(evaluate, eventually, button)
+  }
   return { identity, editor, window: fixture, fixtureName: notepad.name }
+}
+
+async function verifyDepthPreference(evaluate, eventually, fixtureButton) {
+  // Count nested branches in the actual UI; the root window is at depth zero.
+  const tree = () => evaluate(`(() => {
+    const root = document.querySelector('[data-testid="desktop-tree"]')
+    if (!root?.getClientRects().length) return null
+    const depth = ul => Math.max(0, ...Array.from(ul.querySelectorAll(':scope > li > ul'), child => 1 + depth(child)))
+    return {
+      depth: depth(root), count: root.querySelectorAll('[data-testid="desktop-control-node"]').length,
+      truncated: root.parentElement.querySelector('p')?.textContent.includes('已达到读取上限') ?? false,
+    }
+  })()`)
+  const before = await tree()
+  if (before.depth <= 3) {
+    console.warn('SKIP Desktop setting: this Notepad tree is too shallow to demonstrate the 3-level limit')
+    return
+  }
+  for (const id of ['nav-settings', 'settings-desktop', 'pref-maxDepth', 'pref-maxDepth-3', 'settings-back']) {
+    const element = `document.querySelector('[data-testid="${id}"]')`
+    await eventually(id + ' available', () => evaluate(
+      `${element}?.matches(':enabled') && ${element}.getClientRects().length`), fixtureMs)
+    await evaluate(`${element}.click()`)
+  }
+  await evaluate(`document.querySelector(${JSON.stringify(fixtureButton)}).click()`)
+  const after = await eventually('Notepad is inspected again at the selected depth', tree, fixtureMs)
+  assert.equal(after.depth, 3)
+  assert.equal(after.truncated, true)
+  assert.ok(after.count < before.count)
+  console.info(`PASS Desktop depth preference: Notepad depth ${before.depth} -> 3, ${before.count} -> ${after.count} controls, truncation visible`)
 }

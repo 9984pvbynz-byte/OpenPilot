@@ -5,7 +5,10 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ..desktop_api import ControlRequest, Inspect, Invoke, SetValue, WindowsList
+from ..desktop_api import ByHandle, ControlRef, ControlRequest, DesktopRequest, Inspect, Invoke, SetValue, StrictModel, WindowsList, validate_control_text
+from ..desktop_apps import AppId
+from ..text_comparison import CONTEXT, MAX_TEXT
+from ..text_reading import CHUNK_SIZE, MAX_ANSWER, MAX_QUOTE
 from .contracts import AgentError, ToolDefinition
 
 LIST = "desktop.windows.list"
@@ -13,6 +16,14 @@ INSPECT = "desktop.inspect"
 CAPABILITIES = "desktop.control.capabilities"
 INVOKE = "desktop.control.invoke"
 SET_VALUE = "desktop.control.set-value"
+COMPARE = "desktop.control.compare-values"
+READ_TEXT = "desktop.control.read-text"
+QUOTE_TEXT = "desktop.control.quote-text"
+OPEN_APP = "desktop.app.open"
+AUTO_READS = (COMPARE, READ_TEXT, QUOTE_TEXT)
+Digest = Annotated[str, Field(pattern="^[0-9a-f]{64}$", max_length=64)]
+Position = Annotated[int, Field(ge=1, le=MAX_TEXT)]
+Quote = Annotated[str, Field(min_length=1, max_length=MAX_QUOTE)]
 PATTERNS = ("InvokePattern", "ValuePattern", "TextPattern", "SelectionPattern", "TogglePattern", "ExpandCollapsePattern")
 SafeInt = Annotated[int, Field(ge=-(2**53 - 1), le=2**53 - 1)]
 RuntimeId = Annotated[list[Annotated[int, Field(ge=-(2**31), le=2**31 - 1)]], Field(min_length=1, max_length=32)]
@@ -20,6 +31,15 @@ RuntimeId = Annotated[list[Annotated[int, Field(ge=-(2**31), le=2**31 - 1)]], Fi
 
 class _Output(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _OpenAppRequest(DesktopRequest):
+    app_id: AppId
+    timeout_ms: Annotated[int, Field(ge=4000, le=4000)] = 4000
+
+
+class _AppWindow(ByHandle):
+    app_id: AppId
 
 
 class _Bounds(_Output):
@@ -120,6 +140,117 @@ class _CapabilitiesOutput(_Output):
         return self
 
 
+class _Source(StrictModel):
+    target: ByHandle
+    control: ControlRef
+    title: Annotated[str, Field(max_length=512)]
+
+
+class _ReadRequest(DesktopRequest):
+    source: _Source
+    start: Annotated[int, Field(ge=0, le=MAX_TEXT)]
+    digest: Digest | None
+
+
+class _Segment(_Output):
+    length: Annotated[int, Field(ge=0, le=MAX_TEXT)]
+    start: Position
+    text: Annotated[str, Field(max_length=CHUNK_SIZE)]
+    digest: Digest
+
+    @model_validator(mode="after")
+    def complete_segment(self):
+        validate_control_text(self.text)
+        if self.start > max(1, self.length) or len(self.text) != min(CHUNK_SIZE, self.length - self.start + 1):
+            raise ValueError("The segment is incomplete or outside the document.")
+        return self
+
+
+class _Snapshot(StrictModel):
+    source: _Source
+    digest: Digest
+
+
+class _QuoteRequest(DesktopRequest):
+    sources: Annotated[list[_Snapshot], Field(min_length=1, max_length=2)]
+    source_index: Annotated[int, Field(ge=0, le=1)]
+    quote_start: Position
+    quote: Quote
+    answer: Annotated[str, Field(min_length=1, max_length=MAX_ANSWER)]
+
+    @model_validator(mode="after")
+    def selected_source(self):
+        if self.source_index >= len(self.sources) or self.quote_start + len(self.quote) - 1 > MAX_TEXT:
+            raise ValueError("The citation is outside the requested sources.")
+        if len(self.sources) == 2:
+            a, b = (item.source for item in self.sources)
+            if a.target == b.target and a.control == b.control:
+                raise ValueError("Duplicate document.")
+        if not validate_control_text(self.quote).strip() or not validate_control_text(self.answer).strip():
+            raise ValueError("An answer and an exact quotation are required.")
+        return self
+
+
+class _Citation(_Output):
+    title: Annotated[str, Field(max_length=512)]
+    length: Annotated[int, Field(ge=1, le=MAX_TEXT)]
+    quote_start: Position
+    quote: Quote
+
+    @model_validator(mode="after")
+    def within_document(self):
+        if self.quote_start + len(self.quote) - 1 > self.length:
+            raise ValueError("The citation is outside the document.")
+        return self
+
+
+class _CompareRequest(DesktopRequest):
+    left: _Source
+    right: _Source
+
+    @model_validator(mode="after")
+    def distinct_windows(self):
+        if self.left.target.hwnd == self.right.target.hwnd:
+            raise ValueError("Select two different windows.")
+        return self
+
+
+class _Excerpt(_Output):
+    title: Annotated[str, Field(max_length=512)]
+    length: Annotated[int, Field(ge=0, le=MAX_TEXT)]
+    quote: Annotated[str, Field(max_length=2 * CONTEXT + 1)]
+    quote_start: Annotated[int, Field(ge=1, le=MAX_TEXT + 1)]
+
+
+class _Comparison(_Output):
+    equal: bool
+    first_difference: Annotated[int, Field(ge=1, le=MAX_TEXT)] | None
+    single_change: bool
+    left: _Excerpt
+    right: _Excerpt
+    digests: Annotated[list[Annotated[str, Field(pattern="^[0-9a-f]{64}$")]], Field(min_length=2, max_length=2)]
+
+    @model_validator(mode="after")
+    def consistent_comparison(self):
+        a, b = self.left, self.right
+        if self.equal != (self.first_difference is None) or self.equal != (self.digests[0] == self.digests[1]):
+            raise ValueError("Inconsistent comparison.")
+        offset = a.length if self.equal else self.first_difference - 1
+        start = max(0, offset - CONTEXT)
+        for side in (a, b):
+            if (offset > side.length or side.quote_start != start + 1
+                    or len(side.quote) != min(side.length, offset + CONTEXT + 1) - start):
+                raise ValueError("Invalid quote range.")
+        index = offset - start
+        if self.equal:
+            if self.single_change or a.length != b.length or a.quote != b.quote:
+                raise ValueError("Inconsistent matching documents.")
+        elif (a.quote[:index] != b.quote[:index] or a.quote[index:index+1] == b.quote[index:index+1]
+              or (self.single_change and abs(a.length - b.length) > 1)):
+            raise ValueError("Invalid first difference.")
+        return self
+
+
 class _Observed(_Output):
     property: Literal["name", "value", "toggle_state", "expand_collapse_state", "is_enabled"]
     value: Annotated[str, Field(max_length=1024)] | bool
@@ -179,6 +310,10 @@ class ToolRegistry:
             ToolSpec(CAPABILITIES, "capabilities", ControlRequest, _CapabilitiesOutput, "Read current control Patterns and state."),
             ToolSpec(INVOKE, "invoke", Invoke, _ActionOutput, "Invoke exactly one identified control.", True),
             ToolSpec(SET_VALUE, "set-value", SetValue, _ActionOutput, "Set one identified control's complete Value.", True),
+            ToolSpec(COMPARE, "compare-values", _CompareRequest, _Comparison, "Compare text from two observed windows in an automatic task."),
+            ToolSpec(READ_TEXT, "read-text", _ReadRequest, _Segment, "Read one bounded segment of an observed text control in an automatic task."),
+            ToolSpec(QUOTE_TEXT, "quote-text", _QuoteRequest, _Citation, "Recheck all read documents and locate an exact quotation in an automatic task."),
+            ToolSpec(OPEN_APP, "open-app", _OpenAppRequest, _AppWindow, "Open one supported application in an automatic task and observe its window.", True),
         )
         self._specifications = {spec.tool_id: spec for spec in specifications}
 
@@ -192,15 +327,17 @@ class ToolRegistry:
         schema = spec.request_model.model_json_schema()
         schema["properties"].pop("request_id", None)
         schema["required"] = [field for field in schema.get("required", []) if field != "request_id"]
+        permission = "desktop.control.write" if spec.action else "desktop.read"
         return ToolDefinition(
             tool_id=tool_id, name=tool_id, description=spec.description,
             input_schema=schema, output_schema=spec.output_model.model_json_schema(),
             risk_level="HIGH" if spec.action else "LOW",
-            required_permissions=["desktop.control.write"] if spec.action else ["desktop.read"],
+            required_permissions=[OPEN_APP if tool_id == OPEN_APP else permission],
             timeout=4000, capabilities=[spec.operation],
-            verification_strategy="fresh_complete_value" if tool_id == SET_VALUE else (
-                "explicit_fresh_observer" if tool_id == INVOKE else "fresh_observation"
-            ),
+            verification_strategy={
+                SET_VALUE: "fresh_complete_value", INVOKE: "explicit_fresh_observer", COMPARE: "fresh_pair_digests",
+                QUOTE_TEXT: "fresh_sources_and_quote", OPEN_APP: "fresh_app_window",
+            }.get(tool_id, "fresh_observation"),
         )
 
     def list_definitions(self) -> list[dict[str, Any]]:

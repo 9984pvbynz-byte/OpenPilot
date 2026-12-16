@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import os
 from pathlib import Path
 import re
@@ -142,7 +142,9 @@ class ModelStore:
                 raise ModelProviderError("CREDENTIAL_REBIND_BLOCKED", "Remove the channel credential before changing its provider or endpoint.")
             values = current.model_dump()
             values.update(changes)
-            values["updated_at"] = datetime.now(UTC)
+            # A task pins this revision. Same-tick edits and clock rollback
+            # must invalidate old selections even if the model ID is unchanged.
+            values["updated_at"] = max(datetime.now(UTC), current.updated_at + timedelta(microseconds=1))
             try:
                 updated = ChannelConfig.model_validate(values)
             except ValidationError:

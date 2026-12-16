@@ -109,7 +109,7 @@ def error(code, callback):
 def test_component_migration_preserves_model_schema_and_same_connection(core):
     controller, _, shared = core
     with shared._transaction() as db:
-        assert dict(db.execute("SELECT name,value FROM schema_metadata")) == {"schema_version": 1, "agent_schema_version": 1}
+        assert dict(db.execute("SELECT name,value FROM schema_metadata")) == {"schema_version": 1, "agent_schema_version": 2}
         assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} >= {"tasks", "task_steps", "agent_events", "tool_executions", "authorizations", "agent_commands", "model_channels", "model_routes"}
     assert controller.store.shared is shared
 
@@ -537,17 +537,28 @@ def test_observer_does_not_expire_or_mutate_owner_authorizations(core):
         observer.close()
 
 
-def test_history_step_budget_and_oversize_native_result_are_explicit(core):
-    from openpilot_runtime.agent.controller import MAX_TASK_STEPS
+def test_manual_observations_continue_until_history_size_limit(core):
     controller, executor, _ = core
-    task_id = controller.create_task(uid(), "Bounded observations")["task"]["task_id"]
-    for _ in range(MAX_TASK_STEPS):
+    task_id = controller.create_task(uid(), "Inspect several windows")["task"]["task_id"]
+    for index in range(12):
+        detail = controller.prepare_step(uid(), task_id, "desktop.windows.list", {"title": str(index)})
+        detail = controller.execute_step(uid(), task_id, detail["steps"][-1]["step_id"])
+    assert len(detail["executions"]) == 12
+    assert all(item["status"] == "SUCCEEDED" for item in detail["executions"])
+
+    executor.outcome["output"] = {"body": "x" * 600_000}
+    for _ in range(2):
         detail = controller.prepare_step(uid(), task_id, "desktop.windows.list", {})
-        controller.execute_step(uid(), task_id, detail["steps"][-1]["step_id"])
+        detail = controller.execute_step(uid(), task_id, detail["steps"][-1]["step_id"])
+        assert detail["executions"][-1]["status"] == "SUCCEEDED"
     error("TASK_HISTORY_LIMIT", lambda: controller.prepare_step(uid(), task_id, "desktop.windows.list", {}))
-    second_task, step_id = granted(controller)
+
+
+def test_oversize_native_result_is_explicit(core):
+    controller, executor, _ = core
+    task_id, step_id = granted(controller)
     executor.outcome["output"] = {"oversized": "x" * 1_048_576}
-    result = controller.execute_step(uid(), second_task, step_id)
+    result = controller.execute_step(uid(), task_id, step_id)
     assert result["task"]["status"] == "UNKNOWN"
     assert result["executions"][0]["output"] is None
     assert result["executions"][0]["error"]["code"] == "EXECUTION_RESULT_TOO_LARGE"

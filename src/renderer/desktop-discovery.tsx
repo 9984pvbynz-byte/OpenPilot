@@ -4,6 +4,7 @@ import {
   type DesktopInspectData, type DesktopListData, type DesktopWindow,
 } from '../shared/desktop-contract';
 import { DesktopControlPanel } from './desktop-control';
+import type { Preferences } from './preferences';
 
 function describeBounds(bounds: DesktopBounds): string {
   return `(${bounds.left}, ${bounds.top}) · ${bounds.width} × ${bounds.height}`;
@@ -33,7 +34,7 @@ function ControlNode({ node, depth = 0, selected, disabled, select }: {
   );
 }
 
-export function DesktopDiscovery({ connected }: { connected: boolean }) {
+export function DesktopDiscovery({ connected, preferences }: { connected: boolean; preferences: Preferences }) {
   const [title, setTitle] = useState('');
   const [listing, setListing] = useState<DesktopListData | null>(null);
   const [inspection, setInspection] = useState<DesktopInspectData | null>(null);
@@ -64,7 +65,9 @@ export function DesktopDiscovery({ connected }: { connected: boolean }) {
     void perform('listing', async () => {
       setListing(null);
       const filter = title.trim();
-      const result = await window.openPilot.listDesktopWindows(filter ? { title: filter } : {});
+      const result = await window.openPilot.listDesktopWindows({
+        title: filter || undefined, timeout_ms: preferences.timeoutMs,
+      });
       if (result.status === 'ok') {
         setListing(result.data);
       }
@@ -74,7 +77,10 @@ export function DesktopDiscovery({ connected }: { connected: boolean }) {
 
   function inspectWindow({ hwnd, pid }: DesktopWindow) {
     void perform('inspecting', async () => {
-      const result = await window.openPilot.inspectDesktopWindow({ target: { hwnd, pid } });
+      const result = await window.openPilot.inspectDesktopWindow({
+        target: { hwnd, pid }, max_depth: preferences.maxDepth, max_nodes: preferences.maxNodes,
+        timeout_ms: preferences.timeoutMs,
+      });
       if (result.status === 'ok') {
         setInspection(result.data);
       }

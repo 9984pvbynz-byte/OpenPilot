@@ -33,7 +33,7 @@ Controller 不依赖 HTTP、Electron 或厂商 SDK。工具适配器复用现有
 
 新增表为 tasks、task_steps、agent_events、tool_executions、authorizations、agent_commands。ID 主键、任务外键、task/sequence 唯一索引、request_id 唯一和每 task 一个 RUNNING 执行的部分唯一索引形成第二道约束。状态及事件同事务提交，command_id 的参数指纹和响应也持久化。
 
-伴随 OS 文件锁防止另一个 Runtime 抢执行或错误恢复活任务。Controller 提交锁覆盖“校验授权→持久化执行→实际 submit”，等待原生结果前释放，避免暂停/取消后仍有新动作被提交。Agent 命令使用最多8个 daemon 工作线程，无等待队列；模型和 UIA 工作者保持独立。关闭不在 ASGI 上等待原生或存储锁。每 task 最多8步；准备时已存详情预算1 MiB，单结果上限1 MiB。超大结果记录 UNKNOWN，不以截断正文证明成功；大树应先缩小 inspect 范围。
+伴随 OS 文件锁防止另一个 Runtime 抢执行或错误恢复活任务。Controller 提交锁覆盖“校验授权→持久化执行→实际 submit”，等待原生结果前释放，避免暂停/取消后仍有新动作被提交。Agent 命令使用最多8个 daemon 工作线程，无等待队列；模型和 UIA 工作者保持独立。关闭不在 ASGI 上等待原生或存储锁。Phase 2.0 当时每 task 最多 8 步（[现行规则已取消固定总步数](../architecture/task-state-machine.md#任务与步骤)）；准备时已存详情预算1 MiB，单结果上限1 MiB。超大结果记录 UNKNOWN，不以截断正文证明成功；大树应先缩小 inspect 范围。
 
 ## 安全与兼容决定
 

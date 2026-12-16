@@ -19,14 +19,18 @@
 
 | 分类 | 类型 | 当前行为 |
 | --- | --- | --- |
-| 生命周期 | task.created、task.status.changed、task.paused、task.resumed、task.cancelled、task.completed、task.failed、task.unknown | 由真实创建、迁移、控制或恢复操作产生 |
+| 生命周期 | task.created、task.status.changed、task.paused、task.resumed、task.cancelled、task.completed、task.failed、task.unknown | 首条 task.created 的 data 除 status 外，按创建请求记录可选的 `access:"full"` 和 `planner_model`；其余由迁移、控制或恢复产生 |
 | 手动步骤 | agent.planning.started、agent.planning.completed | `data.mode: manual`，表示明确步骤的校验与保存 |
-| 理解与分析 | agent.understanding.started、agent.understanding.completed、agent.analysis.completed | 保留名称，本阶段不发出；没有模型理解或分析实现 |
-| 授权 | authorization.required、authorization.granted、authorization.denied、authorization.expired | 准备、单次只读策略、用户决策、过期检查产生 |
+| 自动规划 | agent.planning.started、agent.planning.completed、agent.planning.failed | 前两者 `data.mode: auto`，分别表示开始决策与已保存步骤；失败记录固定错误码。暂停或取消后的过时回复丢弃，不能推断每轮都有配对完成事件 |
+| 理解与分析 | agent.understanding.started、agent.understanding.completed、agent.analysis.completed | 保留名称，本阶段不发出 |
+| 授权 | authorization.required、authorization.granted、authorization.denied、authorization.expired | 策略授权也先产生 required；granted 的 data.policy 为 `read_only_single_use` 或 `task_full_access` 时表示系统批准，区别于用户逐步批准 |
 | 工具 | tool.execution.started、tool.execution.completed、tool.execution.failed、tool.execution.unknown | 记录真实提交和返回结果；晚到结果带 `late: true` |
-| 最终验证 | verification.started、verification.completed、verification.failed、verification.unknown | 独立读取最终条件；晚到证据带 `late: true`、`settles_task: false` |
+| 暂停请求 | task.pause.requested | 自动任务在独立核验期间收到暂停请求，等待在途读取结算；此时尚未进入 PAUSED |
+| 独立验证 | verification.started、verification.completed、verification.failed、verification.unknown、verification.interrupted | 中间步骤及最终验收共用。多字段复核失败或不确定时，`data.step_id` 指向出问题的字段；暂停或取消中断整组复核时发 interrupted，不表示整组通过 |
 
 进入 PAUSED、CANCELLED、COMPLETED、FAILED、UNKNOWN 时，除 `task.status.changed` 外还产生相应专用事件，两者有不同 sequence。读取成功、工具 VERIFIED、`verification.completed` 与任务 COMPLETED 各有明确范围；晚到验证事件不能被前端解释为任务已完成。恢复时先查看 Task 的实际状态。
+
+独立验证的晚到回调只在任务仍为原版本 UNKNOWN 时记录，事件带 `late: true`、`settles_task: false`。已恢复或版本已改变时丢弃，避免影响新决策的版本校验。
 
 ## 一致性与幂等
 

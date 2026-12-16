@@ -174,3 +174,45 @@ test.runIf(onWindows)('reports a bounded stop timeout when the launcher exits bu
     }
   }
 }, 26_000)
+
+test.runIf(onWindows)('forces a stuck Runtime to exit without terminating its user application', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'openpilot-app-lifetime-'))
+  const runtimeDir = join(sandbox, 'runtime')
+  const ready = join(runtimeDir, 'fixture-ready.json')
+  let subject: ReturnType<typeof watchRuntime> | undefined
+  let runtime: Endpoint | undefined
+  let application: Endpoint | undefined
+  try {
+    await mkdir(runtimeDir)
+    await copyFile(new URL('./fixtures/runtime-stop-timeout.py', import.meta.url), join(runtimeDir, 'openpilot_runtime.py'))
+    await writeFile(join(runtimeDir, 'fixture-stuck'), '')
+    subject = watchRuntime(sandbox)
+    subject.supervisor.start()
+    runtime = await subject.waitForEndpoint()
+    application = JSON.parse(await readFile(ready, 'utf8')) as Endpoint
+    expect(runtime.pid).not.toBe(application.pid)
+    expect(await portIsOpen(application.port)).toBe(true)
+
+    const result = await subject.supervisor.stop()
+    expect(result).toMatchObject({
+      status: 'stopped', runtimePid: runtime.pid, runtimeState: 'exited',
+      reclaim: { tree: 'not-attempted', treeExitCode: null, launcherSignal: 'sent' }
+    })
+    expect(pidExists(result.launcherPid!)).toBe(false)
+    await confirmGone(runtime)
+    expect(pidExists(application.pid)).toBe(true)
+    expect(await portIsOpen(application.port)).toBe(true)
+  } finally {
+    try {
+      if (subject) {
+        await writeFile(join(runtimeDir, 'fixture-release'), '')
+        await subject.supervisor.stop()
+        if (runtime) await confirmGone(runtime)
+        if (!application && existsSync(ready)) application = JSON.parse(await readFile(ready, 'utf8')) as Endpoint
+        if (application) await confirmGone(application)
+      }
+    } finally {
+      await rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    }
+  }
+}, 26_000)

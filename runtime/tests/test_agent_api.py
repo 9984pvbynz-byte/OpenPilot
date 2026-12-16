@@ -10,6 +10,7 @@ import pytest
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
+from openpilot_runtime.agent.native_core import NativeAgentCore
 from openpilot_runtime.agent_api import SUFFIXES
 from test_runtime import RUNTIME_DIR, desktop_post, run_runtime
 
@@ -47,6 +48,23 @@ def created(runtime, goal="Explicit fixture acceptance"):
     return body["data"]["task"]["task_id"]
 
 
+@pytest.mark.parametrize("operation", ["compare-values", "read-text", "quote-text"])
+def test_manual_request_cannot_supply_its_own_document_sources(runtime, operation):
+    left = {"target": TARGET, "control": CONTROL, "title": "A"}
+    right = {"target": {**TARGET, "hwnd": 123}, "control": CONTROL, "title": "B"}
+    inputs = {
+        "compare-values": {"left": left, "right": right},
+        "read-text": {"source": left, "start": 0, "digest": None},
+        "quote-text": {"sources": [{"source": left, "digest": "a" * 64}], "source_index": 0,
+                       "quote_start": 1, "quote": "内容", "answer": "内容"},
+    }
+    task_id = created(runtime)
+    status, body = mutate(runtime, "steps/prepare", task_id=task_id,
+                          tool_id=f"desktop.control.{operation}", input=inputs[operation])
+    assert status == 403 and body["error"]["code"] == "TOOL_BLOCKED"
+    assert post(runtime, "tasks/get", task_id=task_id)[1]["data"]["steps"] == []
+
+
 def prepared(runtime, value="verified", timeout_ms=1000):
     task_id = created(runtime)
     status, body = mutate(runtime, "steps/prepare", task_id=task_id,
@@ -71,6 +89,8 @@ def test_agent_bearer_boundary_before_parsing(runtime, suffix, headers):
 @pytest.mark.parametrize("suffix,fields", [
     ("tasks/create", {"command_id": str(uuid4()), "goal": " "}),
     ("tasks/create", {"command_id": str(uuid4()), "goal": "x", "status": "COMPLETED"}),
+    ("tasks/create", {"command_id": str(uuid4()), "goal": "x", "metadata": {"agent_mode": "auto"}}),
+    ("tasks/create", {"command_id": str(uuid4()), "goal": "x", "mode": "script"}),
     ("tasks/list", {"limit": True}), ("tasks/list", {"limit": 101}),
     ("tasks/events", {"task_id": str(uuid4()), "after_sequence": -1}),
     ("authorizations/decide", {"task_id": str(uuid4()), "authorization_id": str(uuid4()), "command_id": str(uuid4()), "decision": "all"}),
@@ -81,6 +101,110 @@ def test_agent_rejects_invalid_and_renderer_state_mutation(runtime, suffix, fiel
     status, body = post(runtime, suffix, **fields)
     assert status in (404, 422), body
     assert body["status"] == "error" and body["data"] is None
+
+
+@pytest.mark.parametrize("options", [
+    {"access": "full"},
+    {"mode": "auto", "access": "all"},
+    {"mode": "auto", "access": True},
+    {"mode": "auto", "metadata": {"agent_access": "full"}},
+    {"mode": "auto", "metadata": {"planner_model": {}}},
+    {"mode": "auto", "planner_model": {"model_id": "other"}},
+    {"planner_model": {"channel_id": str(uuid4()), "model_id": "other", "channel_updated_at": "2026-01-01T00:00:00Z"}},
+    {"mode": "auto", "planner_model": {"channel_id": str(uuid4()), "model_id": "other",
+                                      "channel_updated_at": "2026-01-01T00:00:00Z", "base_url": "https://invalid.example"}},
+])
+def test_invalid_access_or_planner_options(runtime, options):
+    status, body = mutate(runtime, "tasks/create", goal="Invalid options", **options)
+    assert status == 422 and body["data"] is None
+
+
+@pytest.mark.parametrize("access", ["confirm", "full"])
+def test_auto_without_route_stops_without_running_a_tool(runtime, access):
+    status, body = mutate(runtime, "tasks/create", goal="No model configured", mode="auto", access=access)
+    assert status == 200 and body["data"]["task"]["status"] == "PLANNING"
+    assert body["data"]["task"]["metadata"].get("agent_access", "confirm") == access
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        _, current = post(runtime, "tasks/get", task_id=body["data"]["task"]["task_id"])
+        detail = current["data"]
+        if detail["task"]["status"] == "FAILED":
+            break
+        time.sleep(0.02)
+    assert detail["task"]["error"]["code"] == "PLANNER_UNAVAILABLE"
+    assert not detail["steps"] and not detail["executions"]
+
+
+def test_unknown_engine_cannot_be_overridden_by_http(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENPILOT_AGENT_CORE", "not-a-library-path")
+    with run_runtime(command(tmp_path)) as live:
+        assert live.request("/health", live.headers)[0] == 200
+        assert post(live, "tasks/list", core="python")[0] == 422
+        status, result = post(live, "tasks/list")
+        assert status == 503 and result["error"]["code"] == "AGENT_CORE_UNAVAILABLE"
+        assert "not-a-library-path" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("engine", [
+    "python", pytest.param("rust", marks=pytest.mark.skipif(
+        not NativeAgentCore.available(), reason="Build the Rust Agent Core release library")),
+])
+def test_full_access_selected_model_end_to_end(tmp_path, monkeypatch, engine):
+    from test_model_api import create as create_channel, post as model_post
+    from test_openai_compatible import completion, server
+
+    if engine == "python":
+        monkeypatch.delenv("OPENPILOT_AGENT_CORE", raising=False)
+    else:
+        monkeypatch.setenv("OPENPILOT_AGENT_CORE", engine)
+    decisions = iter([
+        {"tool": "desktop.windows.list"},
+        {"tool": "desktop.inspect", "window": "w1"},
+        {"tool": "desktop.control.capabilities", "control": "c1"},
+        {"tool": "desktop.control.set-value", "control": "c1", "value": "selected"},
+    ])
+
+    def respond(handler):
+        if handler.command == "GET":
+            body = {"object": "list", "data": [{"id": "chosen-model"}]}
+        else:
+            fields = dict.fromkeys(("title", "window", "control", "value", "verify_control", "verify_property", "expected",
+                                    "start", "quote", "answer", "field_plan"))
+            body = completion(json.dumps({**fields, **next(decisions, {"tool": "stop"})}))
+        raw = json.dumps(body).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.end_headers()
+        handler.wfile.write(raw)
+
+    with server(responder=respond) as (url, requests), run_runtime(command(tmp_path)) as live:
+        channel = create_channel(live, base_url=url, model_capabilities={"text_generation": True, "structured_output": True})
+        selection = {"channel_id": channel["id"], "model_id": "chosen-model", "channel_updated_at": channel["updated_at"]}
+        options = {"command_id": str(uuid4()), "mode": "auto", "goal": "selected", "access": "full", "planner_model": selection}
+        status, rejected = mutate(live, "tasks/create", **options)
+        assert status == 409 and rejected["error"]["code"] == "PLANNER_SELECTION_INVALID"
+        assert not requests
+        assert model_post(live, "models/list", channel_id=channel["id"])[0] == 200
+        status, created = mutate(live, "tasks/create", **options)
+        assert status == 200, created
+        task = created["data"]["task"]
+        assert task["metadata"] == {"agent_mode": "auto", "agent_access": "full", "planner_model": selection}
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            detail = post(live, "tasks/get", task_id=task["task_id"])[1]["data"]
+            if detail["task"]["status"] in ("COMPLETED", "FAILED", "UNKNOWN", "AWAITING_CONFIRMATION"):
+                break
+            time.sleep(0.02)
+        assert detail["task"]["status"] == "COMPLETED", detail["task"]
+        assert detail["task"]["result"]["evidence"]["observed"] == "selected"
+        assert [json.loads(r["body"])["model"] for r in requests if r["method"] == "POST"] == ["chosen-model"] * 4
+        assert model_post(live, "channels/update", channel_id=channel["id"], changes={"enabled": False})[0] == 200
+        assert mutate(live, "tasks/create", **options)[1]["data"] == created["data"]
+        status, rejected = mutate(live, "tasks/create", **{**options, "command_id": str(uuid4())})
+        assert status == 409 and rejected["error"]["code"] == "PLANNER_SELECTION_INVALID"
+        assert len(requests) == 5
+    assert f"Agent decision engine={engine}" in "".join(live.log_lines)
 
 
 def test_create_query_ordered_events_and_durable_command_id(runtime):
@@ -194,7 +318,8 @@ def test_payload_limit_and_no_generic_execution_surface(runtime):
     assert desktop_post(runtime, "/v1/agent/tasks/create", "x" * 65_537)[0] == 413
     assert desktop_post(runtime, "/v1/agent/events/publish", {"request_id": str(uuid4())})[0] == 404
     status, body = post(runtime, "tools/list")
-    assert status == 200 and len(body["data"]["tools"]) == 5
+    assert status == 200 and len(body["data"]["tools"]) == 9
+    assert any(t["tool_id"] == "desktop.app.open" and t["risk_level"] == "HIGH" for t in body["data"]["tools"])
     assert {t["risk_level"] for t in body["data"]["tools"]} == {"LOW", "HIGH"}
 
 

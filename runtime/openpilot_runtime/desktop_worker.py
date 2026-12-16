@@ -7,27 +7,43 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 import logging
 from threading import Condition, Thread
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 
+from .desktop_activity import DesktopActivity
 from .windows_uia import DesktopError, WindowsUIA
 
 LOGGER = logging.getLogger(__name__)
-Operation = Literal["list", "inspect", "capabilities", "invoke", "set-value"]
-_OPERATIONS = frozenset(("list", "inspect", "capabilities", "invoke", "set-value"))
-_ACTION_OPERATIONS = frozenset(("invoke", "set-value"))
+Operation = Literal["list", "inspect", "capabilities", "invoke", "set-value", "compare-values", "read-text", "quote-text",
+                    "open-app", "verify-app"]
+_OPERATIONS = frozenset(get_args(Operation))
+_ACTION_OPERATIONS = frozenset(("invoke", "set-value", "open-app"))
 _MAX_ACTION_IDS = 4096
 
 
 class DesktopBackend(Protocol):
+    def open_app(self, app_id: str, *, before_launch: Callable[[Callable[[], None]], None],
+                 input_stamp: int | None = None) -> dict[str, Any]: ...
+
+    def verify_app(self, app_id: str) -> dict[str, Any]: ...
+
     def list_windows(self, title: str | None, max_windows: int) -> dict[str, Any]: ...
 
     def inspect(self, target: dict[str, Any], max_depth: int, max_nodes: int) -> dict[str, Any]: ...
 
     def capabilities(self, target: dict[str, Any], control: dict[str, Any]) -> dict[str, Any]: ...
 
-    def invoke(self, target: dict[str, Any], control: dict[str, Any], verification: dict[str, Any] | None) -> dict[str, Any]: ...
+    def compare_values(self, left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]: ...
 
-    def set_value(self, target: dict[str, Any], control: dict[str, Any], value: str) -> dict[str, Any]: ...
+    def read_text(self, source: dict[str, Any], start: int, digest: str | None) -> dict[str, Any]: ...
+
+    def quote_text(self, sources: list[dict[str, Any]], source_index: int, quote_start: int,
+                   quote: str) -> dict[str, Any]: ...
+
+    def invoke(self, target: dict[str, Any], control: dict[str, Any], verification: dict[str, Any] | None,
+               *, precondition: dict[str, Any] | None = None, input_stamp: int | None = None) -> dict[str, Any]: ...
+
+    def set_value(self, target: dict[str, Any], control: dict[str, Any], value: str,
+                  *, precondition: dict[str, Any] | None = None, input_stamp: int | None = None) -> dict[str, Any]: ...
 
 
 @dataclass
@@ -45,6 +61,8 @@ class DesktopWorker:
         self, backend_factory: Callable[[], AbstractContextManager[DesktopBackend]] = WindowsUIA
     ) -> None:
         self._backend_factory = backend_factory
+        # Synthetic backends have no relationship with the user's Windows session.
+        self.activity = DesktopActivity() if backend_factory is WindowsUIA else None
         self._condition = Condition()
         self._thread: Thread | None = None
         self._active: Job | None = None
@@ -53,6 +71,7 @@ class DesktopWorker:
         # Refuse further actions when full; never evict an accepted action in-session.
         self._action_ids: set[str] = set()
         self._closed = False
+        self._interrupt_inspect: Callable[[], None] | None = None
         self._unavailable: tuple[str, int, str] | None = None
 
     def submit(
@@ -95,6 +114,10 @@ class DesktopWorker:
     def _run(self) -> None:
         try:
             with self._backend_factory() as backend:
+                # Only a process handle crosses threads. COM objects stay here.
+                if isinstance(backend, WindowsUIA) and backend.native_inspector is not None:
+                    with self._condition:
+                        self._interrupt_inspect = backend.native_inspector.interrupt
                 while True:
                     with self._condition:
                         self._condition.wait_for(lambda: self._closed or self._active is not None)
@@ -114,6 +137,16 @@ class DesktopWorker:
                             result = backend.inspect(**job.arguments)
                         elif job.operation == "capabilities":
                             result = backend.capabilities(**job.arguments)
+                        elif job.operation == "compare-values":
+                            result = backend.compare_values(**job.arguments)
+                        elif job.operation == "read-text":
+                            result = backend.read_text(**job.arguments)
+                        elif job.operation == "quote-text":
+                            result = backend.quote_text(**job.arguments)
+                        elif job.operation == "open-app":
+                            result = backend.open_app(**job.arguments)
+                        elif job.operation == "verify-app":
+                            result = backend.verify_app(**job.arguments)
                         elif job.operation == "invoke":
                             result = backend.invoke(**job.arguments)
                         elif job.operation == "set-value":
@@ -130,7 +163,7 @@ class DesktopWorker:
                             uncertain=job.operation in _ACTION_OPERATIONS,
                         )
                     if job.operation in _ACTION_OPERATIONS:
-                        state = result.code if isinstance(result, DesktopError) else result.get("verification_status", "UNKNOWN")
+                        state = result.code if isinstance(result, DesktopError) else result.get("verification_status", "RETURNED")
                         LOGGER.info("UIA request_id=%s operation=%s result=%s", job.request_id, job.operation, state)
                     with self._condition:
                         self._active = None
@@ -151,6 +184,9 @@ class DesktopWorker:
             self._closed = True
             self._condition.notify()
             thread = self._thread
+            interrupt = self._interrupt_inspect if self._active and self._active.operation == "inspect" else None
+        if interrupt is not None:
+            interrupt()
         if thread is not None:
             thread.join(timeout=0.25)
             if thread.is_alive():

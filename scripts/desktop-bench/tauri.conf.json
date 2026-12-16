@@ -1,0 +1,8 @@
+{
+  "productName": "OpenPilot Shell Probe",
+  "version": "0.1.0",
+  "identifier": "dev.openpilot.shellprobe",
+  "build": { "frontendDist": "../../out/renderer" },
+  "app": { "windows": [] },
+  "bundle": { "active": false, "icon": ["target/probe.ico"] }
+}

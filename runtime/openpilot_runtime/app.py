@@ -78,7 +78,7 @@ def create_app(token: str, *, desktop_worker: DesktopWorker | None = None,
     # Constructing this service does not open SQLite or touch stored credentials.
     # Both API surfaces share this exact store; migration stays off the event loop.
     shared_store = models.service().store
-    agents = AgentApi(lambda: shared_store, worker)
+    agents = AgentApi(lambda: shared_store, worker, planner=models.planner())
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):

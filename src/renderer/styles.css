@@ -1,21 +1,21 @@
 .desktop-discovery { font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
 .desktop-discovery h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .desktop-discovery h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
-.desktop-discovery p:not(.issue) { margin: 7px 0 14px; color: #666; font-size: 13px; }
+.desktop-discovery p:not(.issue) { margin: 7px 0 14px; color: var(--muted); font-size: 13px; }
 .desktop-discovery label { display: block; margin: 14px 0 6px; font-size: 13px; }
 .desktop-search { display: flex; align-items: stretch; gap: 8px; }
 .desktop-search input { flex: 1; }
 .desktop-search button, .control-panel > button {
   padding: 8px 14px;
   border-radius: 9px;
-  border: 1px solid #ddd;
+  border: 1px solid #d9deea;
   background: #fff;
   font-size: 13px;
 }
-.desktop-search button { color: #fff; background: #202020; border-color: transparent; }
-.desktop-search button:enabled:hover { background: #383838; }
+.desktop-search button { color: #fff; background: var(--ink); border-color: transparent; }
+.desktop-search button:enabled:hover { background: #353f59; }
 .control-panel > button { margin: 0 8px 8px 0; }
-.control-panel > button:enabled:hover { background: #f5f5f5; }
+.control-panel > button:enabled:hover { background: var(--rail); }
 
 .desktop-result { margin-top: 20px; }
 .desktop-windows, .desktop-tree, .desktop-tree ul { margin: 0; padding: 0; list-style: none; }
@@ -23,7 +23,7 @@
   max-height: 310px;
   overflow: auto;
   padding: 4px;
-  border: 1px solid #e6e6e6;
+  border: 1px solid var(--line);
   border-radius: 10px;
 }
 .desktop-windows button, .desktop-control-select {
@@ -38,19 +38,19 @@
   overflow-wrap: anywhere;
 }
 .desktop-control-select { padding: 4px 10px; }
-:is(.desktop-windows button, .desktop-control-select):enabled:hover { background: #f5f5f5; }
-:is(.desktop-windows button, .desktop-control-select)[aria-pressed=true] { background: #ececec; }
-.desktop-control { padding-block: 6px; border-bottom: 1px solid #eee; }
+:is(.desktop-windows button, .desktop-control-select):enabled:hover { background: var(--rail); }
+:is(.desktop-windows button, .desktop-control-select)[aria-pressed=true] { background: var(--tint); }
+.desktop-control { padding-block: 6px; border-bottom: 1px solid var(--line); }
 .desktop-control code, .control-patterns, .control-panel pre { font: 13px/1.55 Consolas, monospace; }
 .desktop-windows small, .desktop-control small, .control-panel > small, .control-result small {
   display: block;
   margin-top: 3px;
-  color: #666;
+  color: var(--muted);
   font: 12px/1.5 Consolas, monospace;
 }
 .desktop-control small { padding-inline: 10px; }
 
-.control-panel { margin-top: 20px; padding-top: 18px; border-top: 1px solid #e6e6e6; }
+.control-panel { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
 .control-panel > small { margin-bottom: 12px; }
 .control-panel textarea { resize: vertical; margin-bottom: 10px; }
 .control-panel pre {
@@ -58,7 +58,7 @@
   overflow: auto;
   white-space: pre-wrap;
   padding: 10px 12px;
-  background: #f7f7f7;
+  background: var(--rail);
   border-radius: 8px;
 }
 .control-patterns {
@@ -67,11 +67,11 @@
   gap: 6px 18px;
   margin: 14px 0;
 }
-.control-patterns > div { display: flex; gap: 8px; justify-content: space-between; border-bottom: 1px solid #eee; padding-block: 5px; }
+.control-patterns > div { display: flex; gap: 8px; justify-content: space-between; border-bottom: 1px solid var(--line); padding-block: 5px; }
 .control-patterns dd { margin: 0; flex-shrink: 0; }
 .control-invoke-verification { margin-block: 12px; }
 .control-invoke-verification summary { cursor: pointer; font-size: 13px; }
-.control-invoke-verification input[type=checkbox] { accent-color: #222; margin: 0 6px 0 0; vertical-align: middle; }
+.control-invoke-verification input[type=checkbox] { accent-color: var(--accent); margin: 0 6px 0 0; vertical-align: middle; }
 .control-result { margin-top: 16px; padding: 12px 14px; background: #fff8ed; border-radius: 9px; }
 .control-result[data-verification-status=VERIFIED] { background: #eff9f3; }
 .control-result[data-verification-status=FAILED] { background: #fff3f2; }

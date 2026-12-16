@@ -10,6 +10,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .cache/
+target/
+/scripts/desktop-bench/gen/
 *.egg-info/
 *.py[cod]
 *.log

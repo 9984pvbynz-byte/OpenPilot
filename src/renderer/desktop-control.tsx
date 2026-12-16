@@ -21,7 +21,9 @@ export function DesktopControlPanel({ node, inspection, connected, onBusyChange 
   const [capabilityProblem, setCapabilityProblem] = useState<string | null>(null);
   const [capabilityRequestId, setCapabilityRequestId] = useState<string | null>(null);
   const agent = useAgentSession();
-  const task = agent.detail?.task;
+  const detail = agent.detail?.task.task_id === agent.selectedId ? agent.detail : null;
+  const task = detail?.task;
+  const automatic = task?.metadata.agent_mode === 'auto';
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
   const [needsRefresh, setNeedsRefresh] = useState(false);
@@ -36,12 +38,12 @@ export function DesktopControlPanel({ node, inspection, connected, onBusyChange 
   const controls = identifiableControls(inspection.root);
   const verificationNode = controls.find((entry) => JSON.stringify(entry.runtime_id) === verificationControl);
   const validText = (text: string) => !/[\uD800-\uDFFF]/u.test(text) && !text.includes('\0') && [...text].length <= DESKTOP_LIMITS.maxValueLength;
-  const latestStep = agent.detail?.steps.filter((step) => {
+  const latestStep = detail?.steps.filter((step) => {
     const stepTarget = step.input.target as { hwnd?: number; pid?: number } | null;
     const stepControl = step.input.control as { runtime_id?: number[] } | null;
     return stepTarget?.hwnd === target.hwnd && stepTarget.pid === target.pid && JSON.stringify(stepControl?.runtime_id) === JSON.stringify(control.runtime_id);
   }).at(-1);
-  const execution = agent.detail?.executions.find((item) => item.execution_id === latestStep?.execution_id);
+  const execution = detail?.executions.find((item) => item.execution_id === latestStep?.execution_id);
   const status = execution?.verification_status;
   const expectedStates = property === 'toggle_state' ? DESKTOP_TOGGLE_STATES : property === 'expand_collapse_state' ? DESKTOP_EXPAND_STATES : null;
   const validExpected = property === 'is_enabled' || (expectedStates ? expectedStates.some((state) => state === expected) : validText(expected));
@@ -97,7 +99,7 @@ export function DesktopControlPanel({ node, inspection, connected, onBusyChange 
   }
 
   const canOperate = connected && !busy && !needsRefresh;
-  const canPrepare = canOperate && !agent.busy && task && ['CREATED', 'PLANNING', 'VERIFYING'].includes(task.status) && !task.recovery_required && !agent.detail?.steps.some((step) => ['PREPARED', 'EXECUTING', 'UNKNOWN'].includes(step.status));
+  const canPrepare = canOperate && !automatic && !agent.busy && task && ['CREATED', 'PLANNING', 'VERIFYING'].includes(task.status) && !task.recovery_required && !detail?.steps.some((step) => ['PREPARED', 'EXECUTING', 'UNKNOWN'].includes(step.status));
   return <section className="control-panel" aria-labelledby="control-heading" aria-busy={busy}>
     <h3 id="control-heading">选中控件：{node.control_type} {node.name || '（无名称）'}</h3>
     <p>{task ? `当前任务：${task.goal} · ${TASK_LABELS[task.status]}` : '请先新建任务，或从侧栏选择一个任务。未选任务时只能查看控件。'}</p>
@@ -120,6 +122,8 @@ export function DesktopControlPanel({ node, inspection, connected, onBusyChange 
       <label htmlFor="control-current-value">当前 Value</label>
       <pre id="control-current-value" data-testid="control-current-value">{capabilities.current_value === null ? '无法读取或不支持' : capabilities.current_value || '（空值）'}</pre>
       {capabilities.value_truncated && <p>当前 Value 超过显示上限，已截断。</p>}
+    </>}
+    {capabilities && !automatic && <>
       <label htmlFor="control-value">设置内容（最多 {DESKTOP_LIMITS.maxValueLength} 字符）</label>
       <textarea id="control-value" data-testid="control-value" value={value} maxLength={DESKTOP_LIMITS.maxValueLength * 2}
         onChange={(event) => setValue(event.currentTarget.value)} disabled={!connected || busy} rows={3} />
@@ -158,9 +162,9 @@ export function DesktopControlPanel({ node, inspection, connected, onBusyChange 
         disabled={!canPrepare || !capabilities.allowed_operations.includes('invoke') ||
           verifyInvoke && (!verificationNode || !validExpected)}>准备 Invoke 步骤 · 待授权</button>
     </>}
-    <TaskAuthorizationRequests />
-    {latestStep?.status === 'PREPARED' && <button data-testid="task-execute" disabled={!connected || agent.busy || !agent.detail?.authorizations.some((item) => item.authorization_id === latestStep.authorization_id && item.status === 'GRANTED') || task?.status === 'PAUSED' || task?.status === 'UNKNOWN' || task?.recovery_required} onClick={() => { if (task) void agent.run('executeAgentStep', { task_id: task.task_id, step_id: latestStep.step_id, command_id: crypto.randomUUID() }).then(() => setNeedsRefresh(true)); }}>执行已授权步骤</button>}
-    {task?.status === 'VERIFYING' && <button data-testid="task-verify" disabled={!connected || agent.busy || !!task.active_execution_id || !!task.active_verification_id} onClick={() => void agent.run('verifyAgentTask', { task_id: task.task_id, command_id: crypto.randomUUID() })}>独立读取并验证结果</button>}
+    {!automatic && <TaskAuthorizationRequests />}
+    {!automatic && latestStep?.status === 'PREPARED' && <button data-testid="task-execute" disabled={!connected || agent.busy || !detail?.authorizations.some((item) => item.authorization_id === latestStep.authorization_id && item.status === 'GRANTED') || task?.status === 'PAUSED' || task?.status === 'UNKNOWN' || task?.recovery_required} onClick={() => { if (task) void agent.run('executeAgentStep', { task_id: task.task_id, step_id: latestStep.step_id, command_id: crypto.randomUUID() }).then(() => setNeedsRefresh(true)); }}>执行已授权步骤</button>}
+    {!automatic && task?.status === 'VERIFYING' && <button data-testid="task-verify" disabled={!connected || agent.busy || !!task.active_execution_id || !!task.active_verification_id} onClick={() => void agent.run('verifyAgentTask', { task_id: task.task_id, command_id: crypto.randomUUID() })}>独立读取并验证结果</button>}
     {(task?.status === 'UNKNOWN' || task?.recovery_required) && <button data-testid="task-recover" disabled={!connected || agent.busy} onClick={() => void agent.run('recoverAgentTask', { task_id: task.task_id, command_id: crypto.randomUUID() })}>重新感知与恢复检查</button>}
     {execution && <div className="control-result" data-testid="control-result" data-verification-status={status} role="status">
       <VerificationBadge status={status || 'UNKNOWN'} />

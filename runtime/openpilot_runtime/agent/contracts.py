@@ -4,7 +4,10 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from ..model_provider.contracts import safe_label
+from ..text_comparison import MAX_TEXT
 
 TaskStatus = Literal["CREATED", "UNDERSTANDING", "ANALYZING", "PLANNING", "AWAITING_CONFIRMATION", "EXECUTING", "VERIFYING", "COMPLETED", "FAILED", "UNKNOWN", "PAUSED", "CANCELLED"]
 VerificationStatus = Literal["VERIFIED", "FAILED", "UNKNOWN"]
@@ -82,12 +85,49 @@ class ToolDefinition(Contract):
     verification_strategy: str
 
 
+class FieldIntent(Contract):
+    """An untrusted request extracted from the goal, never a control or a grant."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    field: str
+    value: str
+
+
+class ObservationPlan(Contract):
+    """Literal selectors only. A plan never carries a UIA reference or permission."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["compare", "read", "locate"]
+    titles: list[str]
+    control: str | None
+    start: int | None
+
+    @model_validator(mode="after")
+    def validate_selectors(self):
+        count = len(self.titles)
+        if (not 1 <= count <= 2 or len(set(self.titles)) != count
+                or self.kind == "compare" and count != 2
+                or self.kind == "locate" and (count != 1 or self.control is None)
+                or (self.kind == "read") != (self.start is not None)
+                or self.start is not None and not 0 <= self.start <= MAX_TEXT):
+            raise ValueError("Invalid observation plan.")
+        for label in [*self.titles, self.control]:
+            if label is not None and (not 1 <= len(label) <= 256 or safe_label(label) != label.strip()):
+                raise ValueError("Invalid observation selector.")
+        return self
+
+
 class TaskStep(Contract):
     step_id: str
     task_id: str
     tool_id: str
     input: dict[str, Any]
     verification: dict[str, Any] | None = None
+    field_plan: list[FieldIntent] | None = None
+    observation_plan: ObservationPlan | None = None
+    view_expired: bool = Field(default=False, strict=True)
+    # Internal planning intent and the controller's independent checkpoint.
+    # Neither can be supplied in a desktop tool's arguments.
+    continue_after_verify: bool = Field(default=False, strict=True)
+    verified_evidence: dict[str, Any] | None = None
     status: Literal["PREPARED", "EXECUTING", "SUCCEEDED", "FAILED", "UNKNOWN", "CANCELLED"] = "PREPARED"
     created_at: str
     execution_id: str | None = None

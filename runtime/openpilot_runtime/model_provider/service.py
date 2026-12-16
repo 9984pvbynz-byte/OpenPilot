@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -30,6 +32,31 @@ class ModelProviderService:
         self.store, self.credentials = store, credentials
         self.registry = registry or ProviderRegistry()
         self.router = ModelRouter(store, self.registry)
+        # Only admit alternate IDs observed for this exact channel revision. This
+        # bounded, in-memory catalog is needed at task creation, never for replay.
+        self._catalog_lock = Lock()
+        self._catalog: OrderedDict[str, tuple[datetime, frozenset[str]]] = OrderedDict()
+
+    def remember_models(self, channel: ChannelConfig, models: list[dict[str, str]]) -> None:
+        ids = frozenset(item["id"] for item in models)
+        with self._catalog_lock:
+            self._catalog[channel.id] = (channel.updated_at, ids)
+            self._catalog.move_to_end(channel.id)
+            if len(self._catalog) > 16:
+                self._catalog.popitem(last=False)
+
+    def validate_task_model(self, db, channel_id: str, model_id: str, channel_updated_at: str) -> None:
+        # The task transaction already owns the shared connection: no nested
+        # BEGIN, credential lookup, or provider request here.
+        channel = self.store._get(db, channel_id)
+        self.router.validate_channel(channel, ("text_generation", "structured_output"))
+        if channel.model_dump(mode="json")["updated_at"] != channel_updated_at:
+            raise ModelProviderError("CHANNEL_CHANGED", "The selected channel has changed.")
+        if model_id != channel.model_id:
+            with self._catalog_lock:
+                entry = self._catalog.get(channel.id)
+                if not entry or entry[0] != channel.updated_at or model_id not in entry[1]:
+                    raise ModelProviderError("MODEL_NOT_LISTED", "Refresh the available models and select again.")
 
     def list_providers(self):
         return self.registry.list_providers()

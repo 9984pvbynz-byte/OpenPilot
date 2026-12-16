@@ -1,0 +1,88 @@
+/* One short take-off on arrival. Once open, only user actions move the UI. */
+@keyframes unfold {
+  from { transform: translate(-4px, 6px) rotate(var(--fold-angle)) scale(.76); opacity: 0; }
+}
+@keyframes flight {
+  from { transform: scaleX(.66) scaleY(.18); opacity: 0; }
+}
+@keyframes arrive {
+  from { opacity: 0; transform: translateY(7px); }
+}
+@keyframes change-pane {
+  from { opacity: 0; transform: translateX(7px); }
+}
+@keyframes ready {
+  from { opacity: .3; translate: 0 4px; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .flight-mark .brand-mark > :where(g, path) {
+    transform-origin: 8px 52px;
+    animation: unfold 480ms var(--settle) backwards;
+  }
+  .flight-mark .wing-tail { --fold-angle: 34deg; }
+  .flight-mark .wing-sail { --fold-angle: 18deg; animation-delay: 38ms; }
+  .flight-mark .wing-fold { --fold-angle: -15deg; animation-delay: 82ms; }
+  .flight-mark .wing-tip { --fold-angle: -30deg; animation-delay: 120ms; }
+  .flight-lines { animation: flight 720ms 55ms var(--out) backwards; }
+  .home-page h1 { animation: arrive 350ms 60ms var(--out) backwards; }
+  .composer { animation: arrive 360ms 100ms var(--out) backwards; }
+  /* Return to an existing draft directly, without replaying the welcome sequence. */
+  .home-page[data-welcome=false] :is(.flight-mark .brand-mark > *, .flight-lines, h1, .composer) {
+    animation: none;
+  }
+  .composer, .task-search { transition: border-color .2s, box-shadow .24s; }
+  .composer-send {
+    transition: background-color .18s, color .18s, box-shadow .18s, scale .18s var(--settle);
+  }
+  .composer-send:enabled .icon { animation: ready .22s var(--out); }
+  .composer-send:enabled:hover { scale: 1.055; }
+  .composer-send:enabled:active { scale: .93; }
+  .icon-button, .nav-item, .picker-trigger, .composer-mode, .primary, .secondary, .thread-actions button {
+    transition: background-color .15s, color .15s, border-color .15s, box-shadow .15s, scale .15s var(--out);
+  }
+  :is(.nav-item, .icon-button, .picker-trigger, .composer-mode, .primary, .secondary):enabled:active { scale: .975; }
+  .nav-item .icon, .picker-chevron { transition: transform .2s var(--out), color .15s; }
+  .nav-settings:hover .icon { transform: rotate(30deg); }
+  .picker-menu button { transition: background-color .12s, color .12s; }
+
+  /* Keep the closing panel inert. CSS owns both directions, including rapid reversals. */
+  .picker-menu {
+    transition: opacity .16s var(--out), transform .2s var(--out), display .2s allow-discrete;
+  }
+  .picker-menu[hidden] {
+    opacity: 0;
+    transform: translateY(var(--lift)) scale(.975);
+    transition-duration: .1s;
+  }
+  @starting-style {
+    .picker-menu { opacity: 0; transform: translateY(var(--lift)) scale(.975); }
+  }
+  .settings-view, .desktop-page, .task-thread, .settings-page > :is(header, section, div) {
+    animation: change-pane .23s var(--out);
+  }
+  .settings-page header { animation-duration: .18s; }
+  .preference-switch { transition: background-color .18s, filter .15s; }
+  .preference-switch::before { transition: transform .22s var(--settle); }
+  .settings-nav-title .icon { transition: translate .18s var(--out); }
+  .settings-nav-title button:enabled:hover .icon { translate: -2px 0; }
+
+  .sidebar[data-toggled=true] {
+    transition: margin-left .28s var(--out), transform .24s var(--out), display .28s allow-discrete;
+  }
+  @media (width > 760px) {
+    .sidebar[hidden] { margin-left: calc(-1 * var(--sidebar-width)); }
+    @starting-style {
+      .sidebar { margin-left: calc(-1 * var(--sidebar-width)); }
+    }
+  }
+  @media (width <= 760px) {
+    .drawer-shade { transition: opacity .2s, display .2s allow-discrete; }
+    .drawer-shade[hidden] { opacity: 0; pointer-events: none; }
+    .sidebar[hidden] { transform: translateX(-100%); }
+    @starting-style {
+      .drawer-shade { opacity: 0; }
+      .sidebar { transform: translateX(-100%); }
+    }
+  }
+}

@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import os
 import sys
 from types import ModuleType
-from typing import Any
+from typing import Any, Callable
+
+from .desktop_activity import DesktopActivity
+from .text_comparison import MAX_TEXT, compare_texts
+from .uia_client import create_client
 
 
 _COINIT_MULTITHREADED = 0
@@ -38,6 +43,39 @@ class DesktopError(Exception):
         self.code = code
         self.http_status = http_status
         self.uncertain = uncertain
+
+
+def check_precondition(
+    baseline: dict[str, Any], condition: dict[str, Any] | None, read: Callable[[], Any],
+    *, read_identity: Callable[[], dict[str, str]] | None = None,
+) -> str | bool:
+    """Compare raw UIA data immediately before a guarded action. Never log either value."""
+    if (not condition or condition["control"] != baseline.get("control")
+            or condition["property"] != baseline.get("property") or condition["property"] not in ("value", "is_enabled")):
+        raise DesktopError("PRECONDITION_UNAVAILABLE", 422, "The baseline does not match the action's observer.")
+    try:
+        actual = read()
+    except Exception:
+        raise DesktopError("PRECONDITION_UNAVAILABLE", 422, "The prior control state could not be checked.") from None
+    expected_type = bool if condition["property"] == "is_enabled" else str
+    if type(actual) is not expected_type or type(baseline.get("expected")) is not expected_type:
+        raise DesktopError("PRECONDITION_UNAVAILABLE", 422, "The prior control state could not be checked.")
+    if actual != baseline["expected"] or actual == condition["expected"]:
+        raise DesktopError("PRECONDITION_CHANGED", 409, "The control state changed or the goal is already satisfied.")
+    if "field_identity" in baseline:
+        # Runtime IDs can be recycled while a write is awaiting approval. Compare
+        # raw provider strings, never the truncated labels used for display.
+        try:
+            if read_identity is None:
+                raise ValueError()
+            identity = read_identity()
+            if any(type(value) is not str for value in identity.values()):
+                raise ValueError()
+        except Exception:
+            raise DesktopError("PRECONDITION_UNAVAILABLE", 422, "The field identity could not be checked.") from None
+        if identity != baseline["field_identity"]:
+            raise DesktopError("PRECONDITION_CHANGED", 409, "The field identity changed before the write.")
+    return actual
 
 
 def _display_text(value: str | None, maximum: int) -> str:
@@ -250,8 +288,15 @@ class WindowsUIA:
         self._dpi_context: int | None = None
         self._uia: ModuleType | None = None
         self._automation: Any = None
+        self._focus_guarded = False
+        self._activity = DesktopActivity()
         self._walker: Any = None
         self._core: Any = None
+        self.native_inspector = None
+        if os.getenv("OPENPILOT_UIA_ENGINE") == "rust":
+            from .native_uia import NativeInspector
+
+            self.native_inspector = NativeInspector()
 
     def __enter__(self) -> WindowsUIA:
         if sys.platform != "win32":
@@ -270,9 +315,14 @@ class WindowsUIA:
         return self
 
     def __exit__(self, *_: Any) -> None:
-        self._walker = self._automation = self._uia = self._core = None
-        self._uninitialize()
-        self._windows.set_thread_dpi(self._dpi_context)
+        try:
+            if self.native_inspector is not None:
+                self.native_inspector.close()
+        finally:
+            self._walker = self._automation = self._uia = self._core = None
+            self._focus_guarded = False
+            self._uninitialize()
+            self._windows.set_thread_dpi(self._dpi_context)
 
     def _ensure_uia(self) -> None:
         if self._uia is not None:
@@ -284,7 +334,7 @@ class WindowsUIA:
             # The package's public shortcut methods use a global COM client.
             # Own native walker pointers here so they can be released before COM.
             core = client.GetModule("UIAutomationCore.dll")
-            automation = client.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", interface=core.IUIAutomation)
+            automation, self._focus_guarded = create_client(core, client)
             self._walker = automation.RawViewWalker
             self._automation, self._uia, self._core = automation, uia, core
         except Exception:
@@ -310,6 +360,8 @@ class WindowsUIA:
 
     def inspect(self, target: dict[str, Any], max_depth: int, max_nodes: int) -> dict[str, Any]:
         window = self._find_window(target)
+        if self.native_inspector is not None:
+            return self.native_inspector.inspect(window, max_depth, max_nodes)
         self._ensure_uia()
         try:
             element = self._automation.ElementFromHandle(window["hwnd"])
@@ -423,16 +475,63 @@ class WindowsUIA:
                 except Exception:
                     errors.append({"pattern": "ValuePattern", "code": "VALUE_READ_FAILED"})
         allowed = []
-        if enabled and not password:
+        if enabled and not password and self._focus_guarded:
             if patterns["InvokePattern"] is True:
                 allowed.append("invoke")
             if patterns["ValuePattern"] is True and read_only is False:
                 allowed.append("set-value")
+        elif enabled and not password:
+            for pattern in ("InvokePattern", "ValuePattern"):
+                if patterns[pattern] is True:
+                    errors.append({"pattern": pattern, "code": "UIA_FOCUS_UNAVAILABLE"})
         return {
             "window": window, "control": node, "exists": True, "patterns": patterns,
             "allowed_operations": allowed, "is_enabled": enabled, "is_read_only": read_only,
             "is_password": password, "current_value": value, "value_truncated": truncated, "pattern_errors": errors,
         }
+
+    def _comparison_text(self, source: dict[str, Any]) -> str:
+        window, element = self._resolve_control(source["target"], source["control"])
+        if window["title"] != source["title"]:
+            raise DesktopError("COMPARISON_TARGET_CHANGED", 409, "The selected window title changed.")
+        try:
+            if element.CurrentIsPassword:
+                raise DesktopError("PASSWORD_CONTROL", 403, "Password control values cannot be read.")
+            pattern = self._get_pattern(element, "TextPattern")
+            if pattern is not None:
+                # Allow two UTF-16 units per code point plus one whole overflow character.
+                value = pattern.DocumentRange.GetText(2 * MAX_TEXT + 2)
+            else:
+                value = self._read_property(element, "value")
+            if not isinstance(value, str) or "\0" in value:
+                raise ValueError()
+            if len(value) > MAX_TEXT:
+                raise DesktopError("COMPARISON_TOO_LONG", 422, "The document exceeds the comparison limit.")
+            units = len(value.encode("utf-16-le")) // 2
+            # Win32 EDIT can silently cut Value at 4096 units, including mid-surrogate.
+            if pattern is None and units >= 4095:
+                raise ValueError()
+            return value
+        except DesktopError:
+            raise
+        except Exception:
+            raise DesktopError("COMPARISON_UNAVAILABLE", 422, "Complete text could not be read.") from None
+
+    def compare_values(self, left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+        return compare_texts(left["title"], self._comparison_text(left), right["title"], self._comparison_text(right))
+
+    def read_text(self, source: dict[str, Any], start: int, digest: str | None) -> dict[str, Any]:
+        from .text_reading import read_text
+
+        return read_text(self._comparison_text(source), start, digest)
+
+    def quote_text(
+        self, sources: list[dict[str, Any]], source_index: int, quote_start: int, quote: str,
+    ) -> dict[str, Any]:
+        from .text_reading import quote_text
+
+        texts = [self._comparison_text(item["source"]) for item in sources]
+        return quote_text(texts, sources, source_index, quote_start, quote)
 
     def _action_access(self, element: Any) -> None:
         try:
@@ -462,7 +561,10 @@ class WindowsUIA:
         if property_name == "name":
             return element.CurrentName
         if property_name == "is_enabled":
-            return bool(element.CurrentIsEnabled)
+            enabled = element.CurrentIsEnabled
+            if type(enabled) not in (int, bool):
+                raise DesktopError("VERIFICATION_UNAVAILABLE", 422, "The enabled state could not be read.")
+            return bool(enabled)
         if property_name == "value":
             return self._required_pattern(element, "ValuePattern").CurrentValue
         if property_name == "toggle_state":
@@ -506,19 +608,48 @@ class WindowsUIA:
             may_continue=True,
         )
 
+    def _check_dispatch(self, input_stamp: int | None, *, uia: bool = True) -> None:
+        # After slow provider reads, before entering a call that might have effects.
+        self._windows.require_default_desktop()
+        if uia and not self._focus_guarded:
+            raise DesktopError("UIA_FOCUS_UNAVAILABLE", 409, "UIA automatic focus suppression is unconfirmed.")
+        reason = self._activity.check(input_stamp)
+        if reason:
+            code = "DESKTOP_INPUT_CHANGED" if reason == "DESKTOP_IN_USE" else reason
+            raise DesktopError(code, 409, "Desktop inactivity could not be confirmed before the native call.")
+
+    def open_app(self, app_id: str, *, before_launch: Callable[[Callable[[], None]], None],
+                 input_stamp: int | None = None) -> dict[str, Any]:
+        from .desktop_apps import open_app
+
+        # Launch uses Windows directly, without a UIA client or UIA focus changes.
+        def check() -> None:
+            before_launch(lambda: self._check_dispatch(input_stamp, uia=False))
+
+        return open_app(app_id, before_launch=check)
+
+    def verify_app(self, app_id: str) -> dict[str, Any]:
+        from .desktop_apps import verify_app
+
+        return verify_app(app_id)
+
     def invoke(
         self, target: dict[str, Any], control: dict[str, Any], verification: dict[str, Any] | None = None,
+        *, precondition: dict[str, Any] | None = None, input_stamp: int | None = None,
     ) -> dict[str, Any]:
         _, element = self._resolve_control(target, control)
         self._action_access(element)
         pattern = self._required_pattern(element, "InvokePattern")
         before = None
+        if precondition is not None and verification is None:
+            raise DesktopError("PRECONDITION_UNAVAILABLE", 422, "A guarded Invoke requires an observer.")
         if verification is not None:
             try:
                 _, observer = self._resolve_control(target, verification["control"])
-                before = self._read_property(observer, verification["property"])
-                if type(before) is not (bool if verification["property"] == "is_enabled" else str):
-                    raise TypeError("Invalid provider property")
+                if precondition is None:
+                    before = self._read_property(observer, verification["property"])
+                    if type(before) is not (bool if verification["property"] == "is_enabled" else str):
+                        raise TypeError("Invalid provider property")
             except DesktopError:
                 raise
             except Exception:
@@ -527,7 +658,10 @@ class WindowsUIA:
             _, element = self._resolve_control(target, control)
             self._action_access(element)
             pattern = self._required_pattern(element, "InvokePattern")
-        self._windows.require_default_desktop()
+        if precondition is not None and verification is not None:
+            # Sample the observer after rechecking the target, immediately before Invoke.
+            before = check_precondition(precondition, verification, lambda: self._read_property(observer, verification["property"]))
+        self._check_dispatch(input_stamp)
         try:
             pattern.Invoke()
         except Exception as exc:
@@ -539,7 +673,8 @@ class WindowsUIA:
             )
         return self._verify("invoke", target, verification["control"], verification["property"], verification["expected"], before=before)
 
-    def set_value(self, target: dict[str, Any], control: dict[str, Any], value: str) -> dict[str, Any]:
+    def set_value(self, target: dict[str, Any], control: dict[str, Any], value: str,
+                  *, precondition: dict[str, Any] | None = None, input_stamp: int | None = None) -> dict[str, Any]:
         _, element = self._resolve_control(target, control)
         self._action_access(element)
         pattern = self._required_pattern(element, "ValuePattern")
@@ -549,7 +684,22 @@ class WindowsUIA:
             raise DesktopError("VALUE_STATE_UNAVAILABLE", 422, "The control's read-only state could not be verified.") from None
         if read_only:
             raise DesktopError("CONTROL_READ_ONLY", 422, "The selected ValuePattern is read-only.")
-        self._windows.require_default_desktop()
+        if precondition is not None:
+            def read_identity() -> dict[str, str]:
+                widget = self._uia.Control(element=element)
+                identity = {"name": widget.Name, "automation_id": widget.AutomationId}
+                if "window_title" in precondition["field_identity"]:
+                    kind = widget.ControlType
+                    window = self._windows.describe(target["hwnd"])
+                    if window is None or window["pid"] != target["pid"]:
+                        raise ValueError()
+                    identity.update(window_title=window["title"],
+                                    control_type=self._uia.ControlTypeNames.get(kind, f"UnknownControl({kind})"))
+                return identity
+
+            condition = {"control": control, "property": "value", "expected": value}
+            check_precondition(precondition, condition, lambda: pattern.CurrentValue, read_identity=read_identity)
+        self._check_dispatch(input_stamp)
         try:
             pattern.SetValue(value)
         except Exception as exc:

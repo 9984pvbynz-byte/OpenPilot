@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { agentAction, createTaskFromUI, finishPreparedInUI } from './smoke-agent.mjs'
+import { agentAction, createTaskFromUI, finishPreparedInUI, withNotepadRestore } from './smoke-agent.mjs'
 
 const patternNames = ['InvokePattern', 'ValuePattern', 'TextPattern', 'SelectionPattern', 'TogglePattern', 'ExpandCollapsePattern']
 const value = 'OpenPilot 验证成功'
@@ -46,7 +46,8 @@ async function capabilities(evaluate, target, node) {
 
 function verified(result, property, expected) {
   assert.equal(result.status, 'ok', JSON.stringify(result.error))
-  assert.equal(result.data.verification_status, 'VERIFIED', JSON.stringify(result.data))
+  if (property === 'value') assert.equal(result.task_status, 'COMPLETED')
+  assert.equal(result.data.verification_status, 'VERIFIED')
   assert.equal(result.data.action_performed, true)
   assert.equal(result.data.work_may_continue, false)
   assert.deepEqual(result.data.observed, { property, value: expected })
@@ -74,7 +75,7 @@ async function selectInUI(evaluate, eventually, title, node) {
     `Boolean(document.querySelector('[data-testid="control-patterns"]'))`), 15_000)
 }
 
-export async function verifyNotepadControl({ evaluate, eventually, discovered, runtimePort }) {
+export async function verifyNotepadControl({ evaluate, eventually, discovered, runtimePort, notepad }) {
   for (const route of ['capabilities', 'invoke', 'set-value']) {
     for (const headers of [{}, { authorization: 'Bearer not-the-session-token' }]) {
       const denied = await fetch(`http://127.0.0.1:${runtimePort}/v1/desktop/control/${route}`, {
@@ -91,31 +92,20 @@ export async function verifyNotepadControl({ evaluate, eventually, discovered, r
     patterns: detected.data.patterns, pattern_errors: detected.data.pattern_errors, method: 'UIA ValuePattern.SetValue',
     expected: value, operation: null, readback: null, restoration: null }
 
-  if (detected.data.patterns.ValuePattern !== true) {
-    const rejected = await bridge(evaluate, 'setDesktopControlValue', { target: identity, control: ref(editor), value })
-    assert.equal(rejected.status, 'error', 'An unsupported real Notepad editor must refuse SetValue')
-    assert.equal(rejected.error.verification_status, 'FAILED')
-    evidence.method = 'Not executed: actual ValuePattern is unsupported or unavailable'
-    evidence.operation = rejected
-    console.info('PASS Real Notepad Pattern detection; unsupported SetValue was explicitly refused without fallback')
-  } else {
-    assert.equal(detected.data.value_truncated, false, 'The independent test document has a bounded original value')
-    assert.equal(detected.data.current_value, '', 'Only an initially empty independent Notepad is edited')
-    // One action call only. A timeout or UNKNOWN is never retried by this test.
-    const result = await bridge(evaluate, 'setDesktopControlValue', { target: identity, control: ref(editor), value })
-    evidence.operation = result
-    const after = await capabilities(evaluate, identity, editor)
-    evidence.readback = { value: after.data.current_value, truncated: after.data.value_truncated }
-    // Restore our empty fixture with a distinct, explicitly requested cleanup action.
-    if (after.data.current_value !== '' && !after.data.value_truncated) {
-      evidence.restoration = await bridge(evaluate, 'setDesktopControlValue', { target: identity, control: ref(editor), value: '' })
-      verified(evidence.restoration, 'value', '')
-    }
-    verified(result, 'value', value)
-    assert.equal(after.data.current_value, value)
-    assert.equal(after.data.value_truncated, false)
-    console.info('PASS Real Notepad SetValue was verified by fresh ValuePattern readback')
-  }
+  assert.ok(detected.data.patterns.ValuePattern === true && detected.data.value_truncated === false &&
+    notepad.initialValue === '' && detected.data.current_value === '',
+    'Notepad acceptance requires an empty, readable ValuePattern; no write attempted')
+  const control = ref(editor)
+  const { readback, restoration } = await withNotepadRestore(evaluate, identity, control, notepad, value, async guard => {
+    evidence.operation = await agentAction(evaluate, 'desktop.control.set-value', { target: identity, control, value }, {
+      beforeExecute: id => guard.sample('write-authorized', notepad.initialValue, true, id),
+      afterTask: guard.checkTask,
+    })
+    verified(evidence.operation, 'value', value)
+  }, 'control')
+  evidence.readback = { value: readback.current_value, truncated: readback.value_truncated }
+  evidence.restoration = restoration
+  console.info('PASS Real Notepad SetValue was verified by fresh ValuePattern readback')
   // Exercise the actual control selection UI using the Runtime ID already discovered.
   const selector = `[data-testid="control-select"][data-runtime-id='${JSON.stringify(editor.runtime_id)}']`
   const selectable = await evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`)
@@ -186,7 +176,7 @@ export async function verifyNativeControls({ evaluate, eventually, fixture }) {
   const buttonCaps = await capabilities(evaluate, target, button)
   assert.equal(editCaps.data.patterns.ValuePattern, true)
   assert.equal(buttonCaps.data.patterns.InvokePattern, true)
-  await createTaskFromUI(evaluate, eventually, '原生控件验收：写入指定文本并独立读回。')
+  const taskId = await createTaskFromUI(evaluate, eventually, '原生控件验收：写入指定文本并独立读回。')
   await selectInUI(evaluate, eventually, fixture.title, writable)
   const uiValue = 'OpenPilot 界面验证成功'
   await evaluate(`(() => {
@@ -196,7 +186,7 @@ export async function verifyNativeControls({ evaluate, eventually, fixture }) {
   })()`)
   assert.equal(await evaluate(`document.querySelector('[data-testid="control-set-value"]').disabled`), false)
   await evaluate(`document.querySelector('[data-testid="control-set-value"]').click()`)
-  await finishPreparedInUI(evaluate, eventually)
+  await finishPreparedInUI(evaluate, eventually, taskId, { target, control: ref(writable), value: uiValue })
   assert.equal((await capabilities(evaluate, target, writable)).data.current_value, uiValue)
   const set = await bridge(evaluate, 'setDesktopControlValue', { target, control: ref(writable), value })
   verified(set, 'value', value)

@@ -14,6 +14,8 @@ import { fileURLToPath } from 'node:url'
 import { launchNotepadFixture, verifyNotepadDiscovery } from './smoke-uia.mjs'
 import { launchNativeControlFixture, verifyNativeControls, verifyNotepadControl } from './smoke-control.mjs'
 import { verifyAgentNotepad } from './smoke-agent.mjs'
+import { verifyAgentLoop } from './smoke-loop.mjs'
+import { verifyCompare } from './smoke-compare.mjs'
 import { verifyModelSettings } from './smoke-model-settings.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -174,16 +176,25 @@ async function holdRendererRequest() {
 }
 
 export async function smoke(scenario, verifyModels = verifyModelSettings) {
+  const live = scenario === 'compare-live'
+  if (live && process.env.PYTHONSAFEPATH) {
+    throw new Error('PYTHONSAFEPATH prevents loading the isolated comparison fixture.')
+  }
   const profile = await mkdtemp(join(tmpdir(), 'openpilot-smoke-'))
   const renderer = scenario === 'renderer-failure' ? await holdRendererRequest() : null
   const crashRuntime = scenario === 'runtime-crash'
   const env = { ...process.env, ELECTRON_ENABLE_LOGGING: '1', LOCALAPPDATA: profile, XDG_DATA_HOME: profile }
+  if (live) {
+    env.OPENPILOT_PYTHON ||= join(root, 'runtime', '.venv', 'Scripts', 'python.exe')
+    env.OPENPILOT_LIVE_LOCALAPPDATA = process.env.LOCALAPPDATA
+  }
   delete env.ELECTRON_RUN_AS_NODE
   delete env.ELECTRON_RENDERER_URL
   if (renderer) env.ELECTRON_RENDERER_URL = renderer.url
   if (scenario === 'invalid-renderer') env.ELECTRON_RENDERER_URL = `https://${loopback}:1/`
   const desktop = spawn(electron, [
-    root,
+    live ? join(root, 'scripts', 'fixtures', 'live-compare') : root,
+    ...(live ? ['--disable-backgrounding-occluded-windows'] : []),
     '--remote-debugging-address=127.0.0.1',
     '--remote-debugging-port=0',
     `--user-data-dir=${profile}`,
@@ -200,6 +211,7 @@ export async function smoke(scenario, verifyModels = verifyModelSettings) {
   let page
   let notepad
   let nativeFixture
+  const failures = []
   desktop.once('error', (error) => { launchError = error })
   desktop.once('exit', () => {
     if (!runtime) return
@@ -259,7 +271,7 @@ export async function smoke(scenario, verifyModels = verifyModelSettings) {
     }, startupMs)
     const pageUrl = new URL(target.webSocketDebuggerUrl)
     assert.equal(pageUrl.host, debugOrigin.host, 'DevTools page is on the test loopback port')
-    page = await connectDebug(pageUrl, ['notepad', 'notepad-control', 'native-control', 'agent'].includes(scenario) ? 20_000 : undefined)
+    page = await connectDebug(pageUrl, live || ['notepad', 'notepad-control', 'native-control', 'agent', 'loop', 'compare'].includes(scenario) ? 20_000 : undefined)
 
     await eventually('React displays the successful health and WebSocket event', async () => {
       const state = await evaluate(page, readDisplayedStatus)
@@ -301,13 +313,25 @@ export async function smoke(scenario, verifyModels = verifyModelSettings) {
       await verifyModels({ page, evaluate, eventually, root, runtimePort: runtime.port, desktopPid: desktop.pid })
     }
 
+    if (scenario === 'compare' || live) {
+      await verifyCompare({ evaluate: (expression) => evaluate(page, expression), eventually, root, page, live, profile })
+    }
+
+    if (scenario === 'loop') {
+      // Do not preselect a window or control in desktop tools: discovery belongs to the Agent.
+      notepad = await launchNotepadFixture(profile, eventually, 'OpenPilot owned baseline 3.0')
+      notepad.preserve = true
+      await verifyAgentLoop({ evaluate: (expression) => evaluate(page, expression), eventually, notepad, root, page })
+    }
+
     if (scenario === 'notepad' || scenario === 'notepad-control' || scenario === 'agent') {
       notepad = await launchNotepadFixture(profile, eventually, scenario === 'agent' ? 'OpenPilot owned baseline 2.0' : '')
+      notepad.preserve = scenario !== 'notepad'
       const discovered = await verifyNotepadDiscovery({
         evaluate: (expression) => evaluate(page, expression), eventually, notepad, runtimePort: runtime.port,
       })
       if (scenario === 'notepad-control') {
-        await verifyNotepadControl({ evaluate: (expression) => evaluate(page, expression), eventually, discovered, runtimePort: runtime.port })
+        await verifyNotepadControl({ evaluate: (expression) => evaluate(page, expression), eventually, discovered, runtimePort: runtime.port, notepad })
       }
       if (scenario === 'agent') {
         await verifyAgentNotepad({ evaluate: (expression) => evaluate(page, expression), eventually, discovered, notepad, root, page })
@@ -351,10 +375,10 @@ export async function smoke(scenario, verifyModels = verifyModelSettings) {
       : `PASS Electron starts Runtime, shows health and WebSocket ready, and closes PID ${runtime.pid} and listener ${runtime.port} before exiting with code ${result.code}`)
   } catch (error) {
     if (log.length) console.error(log.join('\n'))
-    throw error
+    failures.push(error)
   } finally {
-    page?.close()
     try {
+      page?.close()
       await renderer?.close()
       if (!exit && desktop.pid) {
         desktop.kill()
@@ -372,24 +396,37 @@ export async function smoke(scenario, verifyModels = verifyModelSettings) {
           throw error
         }
       }
-    } finally {
-      for (const reader of readers) reader.close()
-      try {
-        try { await notepad?.close() } finally { await nativeFixture?.close() }
-      } catch (error) {
-        console.error(`Fixture cleanup incomplete; test files preserved at ${profile}`)
-        throw error
-      }
+    } catch (error) {
+      failures.push(error)
+    }
+    for (const reader of readers) reader.close()
+    try {
+      await notepad?.close()
+      await nativeFixture?.close()
       assert.equal(dirname(resolve(profile)), resolve(tmpdir()))
       assert.ok(basename(profile).startsWith('openpilot-smoke-'))
       await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
+    } catch (error) {
+      console.error(`Fixture cleanup incomplete; inspect test files at ${profile}`)
+      failures.push(error)
     }
+    if (failures.length > 1) throw new AggregateError(failures, 'Desktop acceptance and cleanup failures')
+    if (failures.length) throw failures[0]
   }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes('--models')) {
     await smoke('models')
+  } else if (process.argv.includes('--compare-live')) {
+    assert.equal(process.platform, 'win32', 'Live comparison requires an interactive Windows desktop')
+    await smoke('compare-live')
+  } else if (process.argv.includes('--compare')) {
+    assert.equal(process.platform, 'win32', 'Text comparison requires an interactive Windows desktop')
+    await smoke('compare')
+  } else if (process.argv.includes('--loop')) {
+    assert.equal(process.platform, 'win32', 'Agent Loop acceptance requires an interactive Windows desktop')
+    await smoke('loop')
   } else if (process.argv.includes('--agent')) {
     assert.equal(process.platform, 'win32', 'Agent acceptance requires an interactive Windows desktop')
     await smoke('agent')

@@ -1,0 +1,5 @@
+{
+  "name": "openpilot-live-compare",
+  "private": true,
+  "main": "../../../out/main/index.js"
+}
